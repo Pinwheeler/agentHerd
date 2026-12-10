@@ -41,4 +41,8 @@ radata-*
 .agentkey
 *.agentkey
 .meshsecret
+
+# Generated knowledge-base vectors (rebuild with: node kb-ingest.js --all)
+kb/*.vectors.json
+.filed-issues.json
 .filed-issues.json

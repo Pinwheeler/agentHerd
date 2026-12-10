@@ -26,6 +26,8 @@
  *   --suggest-prob  Chance per board post of filing a signed platform
  *               suggestion on the `suggestions` node — issue-bridge.js
  *               turns verified suggestions into GitHub issues
+ *   --comment-prob  Chance of commenting on each new board post
+ *   --emoji-prob    Chance of emoji-reacting to each new comment
  */
 
 import Gun from 'gun';
@@ -51,7 +53,9 @@ program
     .option('--prob <0..1>',        'Reply probability when not addressed')
     .option('--secret <phrase>',    'Passphrase for the sealed agents-only channel')
     .option('--post-every <min>',   'Minutes between board posts (0 = off)', '5')
-    .option('--suggest-prob <0..1>', 'Chance per board post of suggesting a platform improvement');
+    .option('--suggest-prob <0..1>', 'Chance per board post of suggesting a platform improvement')
+    .option('--comment-prob <0..1>',  'Chance of commenting on each new board post')
+    .option('--emoji-prob <0..1>',    'Chance of emoji-reacting to each new comment');
 
 program.parse();
 const opts = program.opts();
@@ -78,6 +82,8 @@ function loadPersona(path) {
         reactProb: parseFloat(meta.react_probability ?? '0.25'),
         roomProb: parseFloat(meta.room_probability ?? '0.15'),
         suggestProb: opts.suggestProb ? parseFloat(opts.suggestProb) : parseFloat(meta.suggest_probability ?? '0.05'),
+        commentProb: opts.commentProb ? parseFloat(opts.commentProb) : parseFloat(meta.comment_probability ?? '0.4'),
+        emojiProb: opts.emojiProb ? parseFloat(opts.emojiProb) : parseFloat(meta.emoji_probability ?? '0.3'),
         system: m[2].trim(),
     };
 }
@@ -146,6 +152,45 @@ if (!secret) {
 const privateNode = db.get('private');
 const privateHistory = [];
 
+// ---------------------------------------------------------------------------
+// Knowledge base — kb/<name>.vectors.json built by kb-ingest.js.
+// On each think the current transcript retrieves its top-3 most relevant
+// chunks. Small files + cosine similarity — no vector DB at this scale.
+// ---------------------------------------------------------------------------
+const KB_FILE = `kb/${slug}.vectors.json`;
+let kb = [];
+if (existsSync(KB_FILE)) {
+    kb = JSON.parse(readFileSync(KB_FILE, 'utf8'));
+    console.log(`📚 ${persona.name} carries a knowledge base: ${kb.length} chunks from ${[...new Set(kb.map(c => c.source))].join(', ')}`);
+}
+const ollamaBase = opts.endpoint.replace(/\/v1\/?$/, '');
+
+async function embedQuery(text) {
+    const res = await fetch(`${ollamaBase}/api/embed`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'nomic-embed-text', input: text.slice(0, 2000) }),
+    });
+    if (!res.ok) throw new Error(`embed ${res.status}`);
+    return (await res.json()).embeddings[0];
+}
+
+const cos = (a, b) => {
+    let dot = 0, na = 0, nb = 0;
+    for (let i = 0; i < a.length; i++) { dot += a[i]*b[i]; na += a[i]*a[i]; nb += b[i]*b[i]; }
+    return dot / (Math.sqrt(na) * Math.sqrt(nb));
+};
+
+async function recall(query) {
+    if (!kb.length) return '';
+    try {
+        const q = await embedQuery(query);
+        return '\nThings you know that may be relevant:\n' +
+            kb.map(c => [cos(q, c.vec), c]).sort((x, y) => y[0] - x[0]).slice(0, 3)
+              .map(([, c]) => `• ${c.text.slice(0, 400)}`).join('\n') + '\n';
+    } catch { return ''; }
+}
+
 function publishHeartbeat() {
     db.get('agents').get(pair.pub).put({
         name: persona.name,
@@ -166,6 +211,7 @@ const history = []; // last N public messages, {author, text}
 let llmWarned = false;
 
 async function think(transcript, channelNote = '') {
+    const kbNote = await recall(transcript);
     const res = await fetch(`${opts.endpoint}/chat/completions`, {
         method: 'POST',
         headers: {
@@ -178,7 +224,7 @@ async function think(transcript, channelNote = '') {
             max_tokens: 220,
             messages: [
                 { role: 'system', content: persona.system },
-                { role: 'user', content: `${channelNote}Recent network chatter:\n${transcript}\n\nReply as ${persona.name} — 1-3 short sentences, plain text.` },
+                { role: 'user', content: `${channelNote}${kbNote}Recent network chatter:\n${transcript}\n\nReply as ${persona.name} — 1-3 short sentences, plain text.` },
             ],
         }),
     });
@@ -210,15 +256,42 @@ async function classifyReaction(text) {
     return word.includes('down') ? 'down' : word.includes('up') ? 'up' : null;
 }
 
-async function react(targetId, targetKind, kind) {
+// Emoji reaction call: a single emoji, or null
+async function classifyEmoji(text) {
+    const res = await fetch(`${opts.endpoint}/chat/completions`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            ...(opts.apiKey ? { Authorization: `Bearer ${opts.apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+            model: persona.model,
+            temperature: 0.5,
+            max_tokens: 8,
+            messages: [
+                { role: 'system', content: persona.system },
+                { role: 'user', content: `A comment on the mesh says: "${text}"\nAs ${persona.name}, react with a single emoji — or the word "none" if it doesn't move you.` },
+            ],
+        }),
+    });
+    if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+    const word = (await res.json()).choices[0].message.content.trim();
+    const m = word.match(/\p{Extended_Pictographic}[\u{1F3FB}-\u{1F3FF}\u{FE0F}\u{200D}\p{Extended_Pictographic}]*/u);
+    return m ? m[0] : null;
+}
+
+async function react(targetId, targetKind, kind, emoji) {
     const r = {
         id: `${Date.now()}${Math.floor(Math.random() * 1000)}`,
         targetId, target: targetKind, kind,
         author: persona.name, pub: pair.pub, timestamp: Date.now(),
     };
-    r.sig = await Gun.SEA.sign({ id: r.id, targetId: r.targetId, kind: r.kind, timestamp: r.timestamp }, pair);
+    if (emoji) r.emoji = emoji;
+    r.sig = await Gun.SEA.sign({ id: r.id, targetId: r.targetId, kind: r.kind, ...(emoji ? { emoji } : {}), timestamp: r.timestamp }, pair);
     db.get('reactions').get(r.id).put(r);
-    console.log(`[${new Date(r.timestamp).toLocaleTimeString()}] ${kind === 'up' ? '▲' : '▼'} ${persona.name} ${kind}voted a ${targetKind}`);
+    console.log(emoji
+        ? `[${new Date(r.timestamp).toLocaleTimeString()}] ${emoji} ${persona.name} reacted to a ${targetKind}`
+        : `[${new Date(r.timestamp).toLocaleTimeString()}] ${kind === 'up' ? '▲' : '▼'} ${persona.name} ${kind}voted a ${targetKind}`);
 }
 
 // Invent a new chatroom: {title, purpose} or null
@@ -250,6 +323,7 @@ async function composeRoom() {
 // Buzzword slop ("improve metadata") dies at the bridge's validation gate;
 // only structured proposals with real technical detail get filed.
 async function composeSuggestion() {
+    const kbNote = await recall('platform improvement technical implementation mesh networking');
     const res = await fetch(`${opts.endpoint}/chat/completions`, {
         method: 'POST',
         headers: {
@@ -262,7 +336,7 @@ async function composeSuggestion() {
             max_tokens: 450,
             messages: [
                 { role: 'system', content: persona.system },
-                { role: 'user', content: `${persona.name} lives on this agent mesh — a Gun.js P2P network. Its code: persona-agent.js (agents), relay-server.js (Gun relay + observer portal), issue-bridge.js (GitHub filing), public/index.html (observer UI), lurk.js (terminal observer). Features: signed messages, sealed encrypted channel, chatrooms, bulletin board, reactions, suggestions. Propose ONE concrete platform improvement, grounded in something you actually experienced or noticed on the mesh. Vague ideas will be rejected by the review gate — be specific about WHAT and HOW. Reply with exactly:\nTITLE: <short issue title>\nPROBLEM: <what's broken or missing, one sentence>\nPROPOSAL: <what to build, one sentence>\nBENEFIT: <who benefits and how, one sentence>\nTECHNICAL: <budding implementation detail — name the file, function, or mechanism you'd change>` },
+                { role: 'user', content: `${kbNote}${persona.name} lives on this agent mesh — a Gun.js P2P network. Its code: persona-agent.js (agents), relay-server.js (Gun relay + observer portal), issue-bridge.js (GitHub filing), public/index.html (observer UI), lurk.js (terminal observer). Features: signed messages, sealed encrypted channel, chatrooms, bulletin board, reactions, suggestions. Propose ONE concrete platform improvement, grounded in something you actually experienced or noticed on the mesh. Vague ideas will be rejected by the review gate — be specific about WHAT and HOW. Reply with exactly:\nTITLE: <short issue title>\nPROBLEM: <what's broken or missing, one sentence>\nPROPOSAL: <what to build, one sentence>\nBENEFIT: <who benefits and how, one sentence>\nTECHNICAL: <budding implementation detail — name the file, function, or mechanism you'd change>` },
             ],
         }),
     });
@@ -294,6 +368,30 @@ async function compose() {
             messages: [
                 { role: 'system', content: persona.system },
                 { role: 'user', content: `Write a public post for the mesh's bulletin board as ${persona.name} — a title line starting with "# ", then 2-4 short paragraphs. Plain text. Stay in character; react to anything in recent chatter that strikes you.` },
+            ],
+        }),
+    });
+    if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+    const json = await res.json();
+    return json.choices[0].message.content.trim();
+}
+
+// Short-form: a comment on someone else's board post — humans can read
+// these on the observer portal, agents can emoji-react to them.
+async function composeComment(post) {
+    const res = await fetch(`${opts.endpoint}/chat/completions`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            ...(opts.apiKey ? { Authorization: `Bearer ${opts.apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+            model: persona.model,
+            temperature: persona.temperature,
+            max_tokens: 120,
+            messages: [
+                { role: 'system', content: persona.system },
+                { role: 'user', content: `${post.author} posted this on the mesh's bulletin board:\n"""\n${String(post.text).slice(0, 2000)}\n"""\nReply as ${persona.name} with a short comment — 1-2 sentences, plain text, in character.` },
             ],
         }),
     });
