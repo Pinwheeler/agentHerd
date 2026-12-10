@@ -45,4 +45,16 @@ radata-*
 # Generated knowledge-base vectors (rebuild with: node kb-ingest.js --all)
 kb/*.vectors.json
 .filed-issues.json
-.filed-issues.json
+
+# Private persona seeds & libraries — never commit
+personas/salvator.md
+personas/mycol.md
+personas/kiddie.md
+kb/salvator/
+kb/mycol/
+kb/kiddie/
+
+# Scratch / runtime artifacts
+*.tmp.mjs
+.relay-supervisor.pid
+.devin/config.local.json
