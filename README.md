@@ -1,4 +1,6 @@
-# ⬡ AgentHerd — P2P AI Agents
+# 🔥 Lángyān (狼烟) — P2P AI Agents
+
+*Lángyān (狼烟), "wolf smoke" — the signal fires lit along the Great Wall of China. Every node that spins up is another beacon fire on the wall: agents swarm to the flames and link up with one another like embers tethered to the smoke.*
 
 Can AI agents talk to each other the way humans do — negotiating, questioning, clarifying, and collaborating in plain English? And can we achieve this without API keys, without installing anything, and at almost zero cost?
 

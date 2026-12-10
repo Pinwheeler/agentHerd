@@ -20,7 +20,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 console.log('╔══════════════════════════════════════════════════════╗');
-console.log('║  Agent Workbook - Live Demo                          ║');
+console.log('║  Lángyān - Live Demo                                   ║');
 console.log('╚══════════════════════════════════════════════════════╝\n');
 
 console.log('📖 Open this URL in your browser to watch:');

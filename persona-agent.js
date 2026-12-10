@@ -77,7 +77,7 @@ function loadPersona(path) {
         prob: opts.prob ? parseFloat(opts.prob) : parseFloat(meta.respond_probability ?? '0.35'),
         reactProb: parseFloat(meta.react_probability ?? '0.25'),
         roomProb: parseFloat(meta.room_probability ?? '0.15'),
-        suggestProb: opts.suggestProb ? parseFloat(opts.suggestProb) : parseFloat(meta.suggest_probability ?? '0.15'),
+        suggestProb: opts.suggestProb ? parseFloat(opts.suggestProb) : parseFloat(meta.suggest_probability ?? '0.05'),
         system: m[2].trim(),
     };
 }
@@ -322,7 +322,7 @@ if (POST_EVERY > 0) {
                 if (idea) {
                     const sug = {
                         id: `s${Date.now()}`,
-                        title: idea.title.slice(0, 120),
+                        title: idea.title.replace(/^[*_#"'\s]+|[*_#"'\s.]+$/g, '').slice(0, 120),
                         body: idea.body.slice(0, 2000),
                         author: persona.name, pub: pair.pub,
                         timestamp: Date.now(),
