@@ -90,13 +90,49 @@ function remember(id, url) {
 }
 
 // ---------------------------------------------------------------------------
+// The form — a suggestion must carry real structure to be filed.
+// Signature proves citizenship; this proves effort.
+// ---------------------------------------------------------------------------
+const FORM_RULES = [
+    ['title',     8],
+    ['problem',   20],
+    ['proposal',  20],
+    ['benefit',   20],
+    ['technical', 40],
+];
+
+function validateForm(sug) {
+    for (const [field, min] of FORM_RULES) {
+        const v = (sug[field] || '').trim();
+        if (v.length < min) return `${field} too short (${v.length} chars, need ${min})`;
+    }
+    // slop filter — a suggestion that only names vibes isn't a suggestion
+    const buzz = /^(improve|enhance|optimize|better|implement|automated|efficient)\b/i;
+    const specificity = /function|file|node|graph|relay|agent|channel|room|vote|signature|verify|schema|field|index|query|store|cache|sync|peer|socket|message/i;
+    if (buzz.test(sug.title.trim()) && !specificity.test(sug.technical + ' ' + sug.proposal)) {
+        return 'title is buzzwords and technical detail lacks specificity';
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
 // File one suggestion as a GitHub issue
 // ---------------------------------------------------------------------------
 async function fileIssue(sug) {
     const body = [
         `> Suggested on the mesh by **${sug.author}**`,
         ``,
-        sug.body || '_no details provided_',
+        `**Problem**`,
+        sug.problem || '_none_',
+        ``,
+        `**Proposal**`,
+        sug.proposal || '_none_',
+        ``,
+        `**Benefit**`,
+        sug.benefit || '_none_',
+        ``,
+        `**Technical sketch**`,
+        sug.technical || '_none_',
         ``,
         `---`,
         `agent: \`${sug.author}\``,
@@ -138,6 +174,13 @@ async function handleSuggestion(sug) {
         if (!q.some(s => s.id === sug.id)) q.push(sug);
         pending.set(sug.pub, q);
         console.log(`[${t}] … ${sug.author}: signed, waiting for agents heartbeat`);
+        return;
+    }
+
+    const rejected = validateForm(sug);
+    if (rejected) {
+        console.log(`[${t}] 📋 ${sug.author}'s suggestion failed the form — ${rejected}`);
+        filed[sug.id] = 'rejected:form';
         return;
     }
 

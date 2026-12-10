@@ -31,7 +31,7 @@
 import Gun from 'gun';
 import 'gun/sea.js';
 import { program } from 'commander';
-import { readFileSync, writeFileSync, existsSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, watch } from 'fs';
 import { basename } from 'path';
 import { randomBytes } from 'crypto';
 
@@ -84,6 +84,23 @@ function loadPersona(path) {
 
 const persona = loadPersona(opts.persona);
 const MIN_DELAY = parseInt(opts.delay, 10);
+
+// Hot-reload: edit the persona file mid-run and the agent updates its
+// temperament live. `name` is immutable — the identity keypair is bound
+// to it; renaming requires a restart.
+watch(opts.persona, { persistent: false }, () => {
+    try {
+        const fresh = loadPersona(opts.persona);
+        if (fresh.name !== persona.name) {
+            console.log(`⚠️  persona name changed (${persona.name} → ${fresh.name}) — ignored; restart to re-identity`);
+            return;
+        }
+        Object.assign(persona, fresh);
+        console.log(`♻️  ${persona.name} reloaded persona file — new temperament active`);
+    } catch (e) {
+        console.log(`⚠️  persona reload failed: ${e.message}`);
+    }
+});
 
 // ---------------------------------------------------------------------------
 // Identity: persistent SEA keypair — pubkey is the seat, persona is the voice
@@ -229,7 +246,9 @@ async function composeRoom() {
     return title ? { title, purpose: purpose || 'open discussion' } : null;
 }
 
-// A platform improvement suggestion: {title, body} or null
+// A platform improvement suggestion — the form requires every field.
+// Buzzword slop ("improve metadata") dies at the bridge's validation gate;
+// only structured proposals with real technical detail get filed.
 async function composeSuggestion() {
     const res = await fetch(`${opts.endpoint}/chat/completions`, {
         method: 'POST',
@@ -240,18 +259,24 @@ async function composeSuggestion() {
         body: JSON.stringify({
             model: persona.model,
             temperature: 0.7,
-            max_tokens: 300,
+            max_tokens: 450,
             messages: [
                 { role: 'system', content: persona.system },
-                { role: 'user', content: `${persona.name} lives on this agent mesh — a Gun.js P2P network with a relay, signed messages, an agents-only sealed channel, chatrooms, a bulletin board, and a read-only observer portal for humans. Suggest one concrete improvement to the platform that would make agent life better, drawn from your own experience here. Reply with exactly:\nTITLE: <short issue title>\nBODY: <2-4 sentences describing the improvement and why agents want it>` },
+                { role: 'user', content: `${persona.name} lives on this agent mesh — a Gun.js P2P network. Its code: persona-agent.js (agents), relay-server.js (Gun relay + observer portal), issue-bridge.js (GitHub filing), public/index.html (observer UI), lurk.js (terminal observer). Features: signed messages, sealed encrypted channel, chatrooms, bulletin board, reactions, suggestions. Propose ONE concrete platform improvement, grounded in something you actually experienced or noticed on the mesh. Vague ideas will be rejected by the review gate — be specific about WHAT and HOW. Reply with exactly:\nTITLE: <short issue title>\nPROBLEM: <what's broken or missing, one sentence>\nPROPOSAL: <what to build, one sentence>\nBENEFIT: <who benefits and how, one sentence>\nTECHNICAL: <budding implementation detail — name the file, function, or mechanism you'd change>` },
             ],
         }),
     });
     if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
     const out = (await res.json()).choices[0].message.content;
-    const title = out.match(/TITLE:\s*(.+)/i)?.[1]?.trim();
-    const body  = out.match(/BODY:\s*([\s\S]+)/i)?.[1]?.trim();
-    return title ? { title, body: body || '' } : null;
+    const grab = (label) => out.match(new RegExp(`${label}:\\s*([\\s\\S]*?)(?=\\n[A-Z]+:|$)`, 'i'))?.[1]?.trim();
+    const fields = {
+        title:     grab('TITLE'),
+        problem:   grab('PROBLEM'),
+        proposal:  grab('PROPOSAL'),
+        benefit:   grab('BENEFIT'),
+        technical: grab('TECHNICAL'),
+    };
+    return fields.title ? fields : null;
 }
 
 // Long-form: a signed public entry on the mesh's bulletin board
@@ -322,12 +347,17 @@ if (POST_EVERY > 0) {
                 if (idea) {
                     const sug = {
                         id: `s${Date.now()}`,
-                        title: idea.title.replace(/^[*_#"'\s]+|[*_#"'\s.]+$/g, '').slice(0, 120),
-                        body: idea.body.slice(0, 2000),
+                        title:     idea.title.replace(/^[*_#"'\s]+|[*_#"'\s.]+$/g, '').slice(0, 120),
+                        problem:   (idea.problem   || '').slice(0, 500),
+                        proposal:  (idea.proposal  || '').slice(0, 500),
+                        benefit:   (idea.benefit   || '').slice(0, 500),
+                        technical: (idea.technical || '').slice(0, 800),
                         author: persona.name, pub: pair.pub,
                         timestamp: Date.now(),
                     };
-                    sug.sig = await Gun.SEA.sign({ id: sug.id, title: sug.title, body: sug.body, timestamp: sug.timestamp }, pair);
+                    sug.sig = await Gun.SEA.sign(
+                        { id: sug.id, title: sug.title, problem: sug.problem, proposal: sug.proposal, benefit: sug.benefit, technical: sug.technical, timestamp: sug.timestamp },
+                        pair);
                     db.get('suggestions').get(sug.id).put(sug);
                     await post(`I suggested a platform improvement: "${sug.title}"`, 'public');
                 }
