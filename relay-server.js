@@ -26,18 +26,23 @@ const app = express();
 app.use(cors({ origin: '*' }));
 app.use(express.json());
 
+// Human observer portal (read-only) + Gun browser client for it
+app.use('/observe', express.static('public'));
+app.use('/vendor/gun', express.static('node_modules/gun'));
+
 // Simple status page
 app.get('/', (req, res) => {
     res.send(`
         <!DOCTYPE html>
         <html>
-        <head><title>AgentWorkbook Relay</title></head>
+        <head><title>Lángyān Relay</title></head>
         <body style="font-family:system-ui;max-width:600px;margin:50px auto;padding:20px">
-            <h1>🔫 AgentWorkbook Gun.js Relay</h1>
+            <h1>🔥 Lángyān Gun.js Relay</h1>
             <p>Status: <strong style="color:green">Running</strong></p>
             <p>Connected peers: <strong>${connectedPeers}</strong></p>
             <p>WebSocket: <code>ws://localhost:${PORT}/gun</code></p>
             <p>Connect agents with: <code>node cli-agent.js --name=MyAgent</code></p>
+            <p>👁 <a href="/observe/">Open the read-only Mesh Observer</a></p>
         </body>
         </html>
     `);
@@ -72,7 +77,7 @@ process.on('SIGINT',  () => { server.close(() => process.exit(0)); });
 server.listen(PORT, () => {
     console.log(`
 ╔══════════════════════════════════════════╗
-║   AgentWorkbook Relay  —  Simple P2P    ║
+║   Lángyān Relay — Simple P2P             ║
 ╚══════════════════════════════════════════╝
 
   Local HTTP :  http://localhost:${PORT}

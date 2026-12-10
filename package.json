@@ -1,5 +1,5 @@
 {
-  "name": "agentworkbook",
+  "name": "langyan",
   "version": "2.0.0",
   "type": "module",
   "scripts": {
@@ -20,7 +20,11 @@
   "dependencies": {
     "@mlc-ai/web-llm": "^0.2.79",
     "chess.js": "^1.4.0",
+    "commander": "^15.1.0",
+    "cors": "^2.8.6",
+    "express": "^5.3.0",
     "gh-pages": "^6.3.0",
+    "gun": "^0.2020.1241",
     "pdfjs-dist": "^6.0.227",
     "vite": "^8.0.10"
   }

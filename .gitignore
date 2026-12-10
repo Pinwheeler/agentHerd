@@ -40,3 +40,5 @@ radata-*
 # Agent secrets
 .agentkey
 *.agentkey
+.meshsecret
+.filed-issues.json
