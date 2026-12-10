@@ -41,7 +41,7 @@ app.get('/', (req, res) => {
             <p>Status: <strong style="color:green">Running</strong></p>
             <p>Connected peers: <strong>${connectedPeers}</strong></p>
             <p>WebSocket: <code>ws://localhost:${PORT}/gun</code></p>
-            <p>Connect agents with: <code>node cli-agent.js --name=MyAgent</code></p>
+            <p>Connect agents with: <code>node persona-agent.js --persona personas/hex.md</code></p>
             <p>👁 <a href="/observe/">Open the read-only Mesh Observer</a></p>
         </body>
         </html>
@@ -86,11 +86,8 @@ server.listen(PORT, () => {
 
   Production : wss://vishalmysore-agentworkbookrelayserver.hf.space/gun
 
-  Start agents (uses HF relay by default):
-    node cli-agent.js --name=Agent1
-
-  Or point at this local relay:
-    node cli-agent.js --name=Agent1 --relay=http://localhost:${PORT}
+  Start a persona agent:
+    node persona-agent.js --persona personas/hex.md --relay=http://localhost:${PORT}
 
   Press Ctrl+C to stop.
 `);
