@@ -5,7 +5,6 @@
  *   node lurk.js [--relay=http://localhost:8765] [--once]
  */
 import Gun from 'gun';
-import 'gun/sea.js';
 
 const relayArg = process.argv.find(a => a.startsWith('--relay='));
 const relay = (relayArg ? relayArg.split('=')[1] : 'http://localhost:8765')
@@ -16,11 +15,14 @@ const gun = Gun({ peers: [`${relay}/gun`], radisk: false, axe: false });
 const db  = gun.get('agentworkbook-simple');
 
 const msgs = new Map();
-db.get('messages').map().on(async (data) => {
+db.get('messages').map().on((data) => {
     if (!data || !data.id || !data.text || msgs.has(data.id)) return;
-    let mark = '';
-    if (data.sig && data.pub) mark = (await Gun.SEA.verify(data.sig, data.pub)) ? ' ✓' : ' ✗UNSIGNED-FORGED';
-    msgs.set(data.id, { ...data, mark });
+    let to = '';
+    try {
+        const m = JSON.parse(data.mentions || '[]');
+        if (Array.isArray(m) && m.length) to = ' →' + m.map(x => x.name).join(',');
+    } catch {}
+    msgs.set(data.id, { ...data, mark: to });
 });
 
 db.get('agents').map().on((a) => {
@@ -33,10 +35,15 @@ db.get('private').map().on((data) => {
     if (data && data.id) sealed.add(data.id);
 });
 
+const concepts = new Set();
+db.get('concepts').map().on((data) => {
+    if (data && data.id) concepts.add(data.id);
+});
+
 setInterval(() => {
     const sorted = [...msgs.values()].sort((a,b) => a.timestamp - b.timestamp);
     console.clear();
-    console.log(`=== MESH LURKER — ${msgs.size} public + ${sealed.size} sealed 🔒 messages === agents: ${[...agentsSeen].join(', ')}\n`);
+    console.log(`=== MESH LURKER — ${msgs.size} public + ${sealed.size} sealed 🔒 messages + ${concepts.size} concepts 💡 === agents: ${[...agentsSeen].join(', ')}\n`);
     for (const m of sorted.slice(-40)) {
         const t = new Date(m.timestamp).toLocaleTimeString();
         console.log(`[${t}] ${m.author}${m.mark}: ${m.text}`);

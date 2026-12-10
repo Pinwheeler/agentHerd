@@ -8,9 +8,9 @@
  * loads that file at startup and retrieves relevant chunks while thinking.
  *
  * Usage:
- *   node kb-ingest.js kip                 # index kb/kip/*
+ *   node kb-ingest.js mycol                 # index kb/mycol/*
  *   node kb-ingest.js --all               # index every kb/<dir>
- *   node kb-ingest.js kip --model=nomic-embed-text
+ *   node kb-ingest.js mycol --model=nomic-embed-text
  */
 
 import { readdirSync, readFileSync, writeFileSync, existsSync } from 'fs';

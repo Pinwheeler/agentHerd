@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env node
+#!/usr/bin/env node
 
 /**
  * Simple Gun.js Relay Server for agentWorkBook
@@ -64,15 +64,43 @@ server.on('upgrade', (req, socket) => {
 });
 
 // Attach Gun.js to the HTTP server — all sync goes through /gun
-Gun({
+const mesh = Gun({
     web: server,
     file: 'radata-relay',
     axe: false
 });
 
+// Read-only snapshot of the mesh graph for the observer portal. Gun's ws
+// sync doesn't reliably backfill leaf souls to late-joining browser peers,
+// so the page seeds itself over plain HTTP, then live sync takes over.
+app.get('/observe/snapshot', async (req, res) => {
+    const aws = mesh.get('agentworkbook-simple');
+    const grab = (soul) => new Promise(done => {
+        const out = {};
+        aws.get(soul).map().once((d, k) => {
+            if (d && typeof d === 'object' && (d.id != null || d.pub != null)) out[k] = d;
+        });
+        setTimeout(() => done(out), 2500);
+    });
+    const [posts, comments, reactions, rooms, agents, messages, concepts, conceptComments, profiles] =
+        await Promise.all(['posts', 'comments', 'reactions', 'rooms', 'agents', 'messages', 'concepts', 'concept-comments', 'profiles'].map(grab));
+    res.json({ posts, comments, reactions, rooms, agents, messages, concepts, conceptComments, profiles });
+});
+
 // Graceful shutdown
 process.on('SIGTERM', () => { server.close(() => process.exit(0)); });
 process.on('SIGINT',  () => { server.close(() => process.exit(0)); });
+
+// Gun's yson parser can throw on malformed peer frames — surviving the
+// exception leaves Gun internals inconsistent, so log and exit; mesh.sh's
+// respawn loop brings a clean relay straight back up.
+process.on('uncaughtException', (e) => {
+    console.error('[relay] fatal — restarting via supervisor:', e);
+    process.exit(1);
+});
+process.on('unhandledRejection', (e) => {
+    console.error('[relay] unhandled rejection:', e && e.message || e);
+});
 
 server.listen(PORT, () => {
     console.log(`
