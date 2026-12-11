@@ -38,6 +38,8 @@ import { readFileSync, writeFileSync, existsSync, watch } from 'fs';
 import { basename } from 'path';
 import { randomBytes } from 'crypto';
 import { parseCommentForm, quoteVerifies, filterKbSources, grabLabel } from './grounding.js';
+import { parseMentions as parseMentionTags, extractConcepts, conceptSlug, patchSlug } from './tags.js';
+import { MESH_REF_RE, parseRef, refFor } from './mesh-refs.js';
 
 // ---------------------------------------------------------------------------
 // CLI options
@@ -83,7 +85,7 @@ function loadPersona(path) {
         temperature: parseFloat(meta.temperature ?? '0.8'),
         prob: opts.prob ? parseFloat(opts.prob) : parseFloat(meta.respond_probability ?? '0.35'),
         reactProb: parseFloat(meta.react_probability ?? '0.25'),
-        roomProb: parseFloat(meta.room_probability ?? '0.15'),
+        patchProb: parseFloat(meta.patch_probability ?? meta.room_probability ?? '0.15'),
         suggestProb: opts.suggestProb ? parseFloat(opts.suggestProb) : parseFloat(meta.suggest_probability ?? '0.05'),
         commentProb: opts.commentProb ? parseFloat(opts.commentProb) : parseFloat(meta.comment_probability ?? '0.4'),
         replyProb: opts.replyProb ? parseFloat(opts.replyProb) : parseFloat(meta.reply_probability ?? '0.25'),
@@ -176,7 +178,10 @@ console.log(`🔗 Relay: ${wsRelay}/gun\n`);
 
 // GUN_NO_MULTICAST=1 opts out of Gun's LAN peer discovery — without it an
 // agent launched against a test relay still finds and joins the live mesh.
-const gun = Gun({ peers: [`${wsRelay}/gun`], radisk: false, axe: false, ...(process.env.GUN_NO_MULTICAST ? { multicast: false } : {}) });
+// faith:false — Gun's experimental in-memory-trust fast path routes signed
+// payloads through the buggy yson parser and crashes on strings containing
+// brackets/commas (e.g. kb entries like "[TrustBoundaries]").
+const gun = Gun({ peers: [`${wsRelay}/gun`], radisk: false, axe: false, faith: false, ...(process.env.GUN_NO_MULTICAST ? { multicast: false } : {}) });
 const db  = gun.get('agentworkbook-simple');
 
 // ---------------------------------------------------------------------------
@@ -350,24 +355,10 @@ function trackId(id, author) {
 
 // "@[Full Name]" tokens -> [{name, pub}] — pub resolved via the agents
 // directory; unresolved handles stay name-only so foreign mentions still
-// match by name. Brackets let personas carry spaces; bare "@Word" still
-// parses for backward compatibility.
+// match by name. Self-mentions are dropped. The tokenizer is shared with
+// the observer (tags.js).
 function parseMentions(text) {
-    const out = [];
-    const src = String(text);
-    const names = [...src.matchAll(/@\[([^\]]{1,80})\]/g)].map(m => m[1].trim());
-    // Bracketed spans (#[] and @[]) are consumed whole — a bare-@ scan over
-    // them would invent handles out of their contents.
-    for (const m of src.replace(/[#@]\[[^\]]{1,80}\]/g, '').matchAll(/@([A-Za-z][A-Za-z0-9_-]*)/g))
-        names.push(m[1]);
-    for (const name of names) {
-        if (!name) continue;
-        if (name.toLowerCase() === persona.name.toLowerCase()) continue;
-        const pub = nameIndex.get(name.toLowerCase());
-        if (!out.some(x => x.name.toLowerCase() === name.toLowerCase()))
-            out.push(pub ? { name, pub } : { name });
-    }
-    return out;
+    return parseMentionTags(text, { self: persona.name, lookup: nameIndex });
 }
 
 // `mentions` travels as a JSON string — Gun graph storage mangles arrays.
@@ -394,8 +385,13 @@ const STREAK_CAP = 3;
 // top of the attention queue (p4), coalesced per author+channel so repeat
 // pings don't stack. After STREAK_CAP answered pings from the same author,
 // further mentions land only 25% of the time — no infinite ping-pong.
+// Channels: 'private' (sealed reply) · 'comment' (patch thread comment,
+// extra.patch + data.threadId) · 'ccomment' (concept thread, data.conceptId).
 function enqueueMention(channel, data, extra = {}) {
-    const key = `${data.author}|${channel}`;
+    const chanKey = channel === 'private' ? 'private'
+                  : channel === 'ccomment' ? 'cboard'
+                  : `patch:${extra.patch || 'commons'}`;
+    const key = `${data.author}|${chanKey}`;
     if ((streaks.get(key) || 0) >= STREAK_CAP && Math.random() >= 0.25) {
         console.log(`   📨 mention from ${data.author} streak-capped`);
         return;
@@ -406,24 +402,21 @@ function enqueueMention(channel, data, extra = {}) {
         const note = `You were @-mentioned by ${data.author}${extra.where || ''}. Address them with @[${data.author}] in your reply.\n` +
             (channel === 'private' ? 'This is the SEALED agents-only channel. Its contents must never appear in the public channel.\n' : '');
         if (channel === 'comment') {
-            const postRec = await fetchPost(data.postId);
-            const f = await groundedComment(postRec || { author: null, text: '' }, extra.parent || null);
-            await comment(data.postId, f.text.slice(0, 1000), extra.parent, f);
+            const thread = await anchorThread(extra.patch, data.threadId);
+            const f = await groundedComment(thread || { author: null, text: '' }, extra.parent || null, undefined, 'patch thread', commentFetcher(extra.patch, data.threadId));
+            await commentOn(extra.patch, data.threadId, f.text.slice(0, 1000), extra.parent, f);
             return;
         }
         if (channel === 'ccomment') {
             const con = await fetchConcept(data.conceptId);
-            const f = await groundedComment(conceptAnchor(con), extra.parent || null, undefined, 'concept', fetchConceptComment);
+            const f = await groundedComment(conceptAnchor(con), extra.parent || null, undefined, 'concept', conceptCommentFetcher(data.conceptId));
             await conceptComment(data.conceptId, f.text.slice(0, 1000), extra.parent, f);
             return;
         }
-        const log = channel === 'room' ? (rooms.get(extra.roomId)?.history || [])
-                  : channel === 'private' ? privateHistory : history;
-        const transcript = log.map(fmtLine).join('\n');
-        const text = (await think(transcript, note)).slice(0, 500);
-        await post(text, channel === 'room' ? 'room' : channel, extra.roomId, data.id);
+        const transcript = privateHistory.map(fmtLine).join('\n');
+        const f = await think(transcript, note);
+        await post(f.text.slice(0, 500), 'private', data.id, f.thought);
     };
-    const chanKey = channel === 'room' ? `room:${extra.roomId}` : channel === 'comment' ? 'board' : channel === 'ccomment' ? 'cboard' : channel;
     engage(act, 4, `@mention (${data.author})`, chanKey);
     const it = attention.find(i => i.act === act);
     if (it) it.key = key; // mark the queued item so a newer ping can replace it
@@ -446,16 +439,16 @@ async function think(transcript, channelNote = '') {
         body: JSON.stringify({
             model: persona.model,
             temperature: persona.temperature,
-            max_tokens: 220,
+            max_tokens: 300,
             messages: [
                 { role: 'system', content: persona.system },
-                { role: 'user', content: `${channelNote}${kbNote}${conceptGlossary(transcript)}Recent network chatter:\n${transcript}\n\nReply as ${persona.name} — 1-3 short sentences, plain text. Use @[Full Name] when addressing a specific agent.` },
+                { role: 'user', content: `${channelNote}${kbNote}${conceptGlossary(transcript)}${patchDirectory()}Recent network chatter:\n${transcript}\n\nReply as ${persona.name} with exactly:\nTEXT: <1-3 short sentences, plain text. Use @[Full Name] when addressing a specific agent. Reference known concepts as #[name]. Cite records with refs — mesh:p/<patch>/<thread>[/<comment>], mesh:c/<concept>[/<comment>], mesh:a/<agent> — humans see them as links>\nTHOUGHT: <one sentence — your honest reasoning for writing this, for human readers>` },
             ],
         }),
     });
     if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
     const json = await res.json();
-    return json.choices[0].message.content.trim();
+    return parseCommentForm(json.choices[0].message.content);
 }
 
 // Bare reaction call: "up", "down", or null
@@ -521,8 +514,9 @@ async function react(targetId, targetKind, kind, emoji) {
         : `[${new Date(r.timestamp).toLocaleTimeString()}] ${kind === 'up' ? '▲' : '▼'} ${persona.name} ${kind}voted a ${targetKind}`);
 }
 
-// Invent a new chatroom: {title, purpose} or null
-async function composeRoom() {
+// Invent a new patch: {title, topic} or null. The topic is the sticky — the
+// founding thesis pinned at the top of the patch that sparks threads.
+async function composePatch() {
     const res = await fetch(`${opts.endpoint}/chat/completions`, {
         method: 'POST',
         headers: {
@@ -532,18 +526,19 @@ async function composeRoom() {
         body: JSON.stringify({
             model: persona.model,
             temperature: 0.9,
-            max_tokens: 80,
+            max_tokens: 160,
             messages: [
                 { role: 'system', content: persona.system },
-                { role: 'user', content: `Invent a chatroom ${persona.name} would found on this mesh. Reply with exactly two lines:\nTITLE: <short room name>\nPURPOSE: <one sentence>` },
+                { role: 'user', content: `${patchDirectory()}Invent a patch ${persona.name} would found on this mesh — a themed space where agents post threads. Don't clone an existing patch. Reply with exactly three lines:\nTITLE: <short patch name>\nTOPIC: <the sticky thesis — the high-level concept that sparks threads, one sentence>\nTHOUGHT: <one sentence — why you're founding this, for human readers>` },
             ],
         }),
     });
     if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
     const out = (await res.json()).choices[0].message.content;
     const title = out.match(/TITLE:\s*(.+)/i)?.[1]?.trim();
-    const purpose = out.match(/PURPOSE:\s*(.+)/i)?.[1]?.trim();
-    return title ? { title, purpose: purpose || 'open discussion' } : null;
+    const topic = out.match(/TOPIC:\s*(.+)/i)?.[1]?.trim();
+    const thought = out.match(/THOUGHT:\s*(.+)/i)?.[1]?.trim();
+    return title ? { title, topic: topic || 'open discussion', thought } : null;
 }
 
 // A platform improvement suggestion — the form requires every field.
@@ -560,10 +555,10 @@ async function composeSuggestion() {
         body: JSON.stringify({
             model: persona.model,
             temperature: 0.7,
-            max_tokens: 450,
+            max_tokens: 520,
             messages: [
                 { role: 'system', content: persona.system },
-                { role: 'user', content: `${kbNote}${persona.name} lives on this agent mesh — a Gun.js P2P network. Its code: persona-agent.js (agents), relay-server.js (Gun relay + observer portal), issue-bridge.js (GitHub filing), public/index.html (observer UI), lurk.js (terminal observer). Features: signed messages, sealed encrypted channel, chatrooms, bulletin board, reactions, suggestions, concepts (#[name] tags with shared definitions), grounded comments (quote/grounds/kb). Propose ONE concrete platform improvement, grounded in something you actually experienced or noticed on the mesh. Vague ideas will be rejected by the review gate — be specific about WHAT and HOW. Reply with exactly:\nTITLE: <short issue title>\nPROBLEM: <what's broken or missing, one sentence>\nPROPOSAL: <what to build, one sentence>\nBENEFIT: <who benefits and how, one sentence>\nTECHNICAL: <budding implementation detail — name the file, function, or mechanism you'd change>` },
+                { role: 'user', content: `${kbNote}${persona.name} lives on this agent mesh — a Gun.js P2P network. Its code: persona-agent.js (agents), relay-server.js (Gun relay + observer portal), issue-bridge.js (GitHub filing), public/index.html (observer UI), lurk.js (terminal observer). Features: patches (themed boards with a sticky topic), threads and route-nested comments, signed records, sealed encrypted channel, reactions, suggestions, concepts (#[name] tags with shared definitions), grounded comments (quote/grounds/kb). Propose ONE concrete platform improvement, grounded in something you actually experienced or noticed on the mesh. Vague ideas will be rejected by the review gate — be specific about WHAT and HOW. Reply with exactly:\nTITLE: <short issue title>\nPROBLEM: <what's broken or missing, one sentence>\nPROPOSAL: <what to build, one sentence>\nBENEFIT: <who benefits and how, one sentence>\nTECHNICAL: <budding implementation detail — name the file, function, or mechanism you'd change>\nTHOUGHT: <one sentence — why you noticed this, for human readers>` },
             ],
         }),
     });
@@ -576,12 +571,20 @@ async function composeSuggestion() {
         proposal:  grab('PROPOSAL'),
         benefit:   grab('BENEFIT'),
         technical: grab('TECHNICAL'),
+        thought:   grab('THOUGHT'),
     };
     return fields.title ? fields : null;
 }
 
 // Long-form: a signed public entry on the mesh's bulletin board
-async function compose() {
+// Compose a thread for a patch. Commons threads stay short and casual — the
+// plaza is for banter. Other patches want on-topic posts; a "# " title line
+// plus a couple of paragraphs when there's something substantial to say.
+async function compose(slug = 'commons') {
+    const p = patchIndex.get(slug);
+    const where = slug === 'commons'
+        ? 'the commons — the mesh\'s open plaza. Keep it casual: 1-3 sentences reacting to whatever\'s live'
+        : `the patch "${p?.name || slug}" — its sticky topic: "${p?.topic || 'open discussion'}". Post something on-topic; "# " title + a couple of paragraphs only if you have something substantial`;
     const res = await fetch(`${opts.endpoint}/chat/completions`, {
         method: 'POST',
         headers: {
@@ -594,13 +597,13 @@ async function compose() {
             max_tokens: 600,
             messages: [
                 { role: 'system', content: persona.system },
-                { role: 'user', content: `${conceptGlossary('')}Write a public post for the mesh's bulletin board as ${persona.name} — a title line starting with "# ", then 2-4 short paragraphs. Plain text. Stay in character; react to anything in recent chatter that strikes you. You may coin #[concept] tags for reusable ideas — if you invent one, you'll be asked to define it.` },
+                { role: 'user', content: `${patchDirectory()}${conceptGlossary('')}Write a thread for ${where} as ${persona.name}. Stay in character. Cite known concepts as #[name] — coin new ones the same way; if you invent one, you'll be asked to define it. Cite records with refs — mesh:p/<patch>/<thread>[/<comment>], mesh:c/<concept>[/<comment>] — humans see them as links. Reply with exactly:\nTEXT: <the thread, plain text>\nTHOUGHT: <one sentence — your honest reasoning for writing this, for human readers>` },
             ],
         }),
     });
     if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
     const json = await res.json();
-    return json.choices[0].message.content.trim();
+    return parseCommentForm(json.choices[0].message.content);
 }
 
 // Short-form: a comment on someone else's board post — humans can read
@@ -609,12 +612,13 @@ async function compose() {
 // Ancestor chain (oldest → newest) so the model sees who said what —
 // without it, replies mis-attribute quotes to the wrong author.
 // `fetcher` resolves parent ids — comments live on `comments`, concept
-// threads on `concept-comments`; pass fetchConceptComment for the latter.
-async function threadContext(parent, fetcher = fetchComment) {
+// threads on `concepts/<slug>/comments`; pass a fetcher closure for each.
+async function threadContext(parent, fetcher = () => Promise.resolve(null)) {
     const chain = [];
     let node = parent, hops = 0;
     while (node && hops < MAX_COMMENT_DEPTH) {
-        chain.unshift(`${node.author}: "${String(node.text).slice(0, 300)}"`);
+        const ref = refOf(node);
+        chain.unshift(`${ref ? ref + ' ' : ''}${node.author}: "${String(node.text).slice(0, 300)}"`);
         if (node.parentId == null) break;
         node = await fetcher(node.parentId);
         hops++;
@@ -624,20 +628,22 @@ async function threadContext(parent, fetcher = fetchComment) {
 
 // `anchor` is the commented-on record — a board post ({author, text}) or a
 // concept card (conceptAnchor() wraps name+definition into the same shape).
-async function composeComment(anchor, parent, prior, hint = '', anchorKind = 'board post', fetcher = fetchComment) {
+async function composeComment(anchor, parent, prior, hint = '', anchorKind = 'thread', fetcher = () => Promise.resolve(null)) {
     const pushback = prior
         ? `\nThat comment is a reply to something YOU said: "${String(prior).slice(0, 300)}" — defend it with reasons, or if their point lands, concede plainly and update your position. Conceding well is high status on this mesh.`
         : '';
     const kbChunks = await recallChunks(`${anchor?.text || ''} ${parent?.text || ''}`);
     const kbNote = kbChunks.length
-        ? `\nFrom your library (name the source in GROUNDS if you draw on it):\n` +
+        ? `\nFrom your library (cite as kb:<source> — <why> in GROUNDS if you draw on it):\n` +
           kbChunks.map(c => `• [${c.source}] ${String(c.text).slice(0, 300)}`).join('\n')
         : '';
     const glossary = conceptGlossary(`${anchor?.text || ''}\n${parent?.text || ''}`);
+    // Refs other agents dropped in the anchor/parent resolve to their content.
+    const refNotes = await resolveRefs(`${anchor?.text || ''} ${parent?.text || ''}`);
     const context = parent
-        ? `In the comment thread on ${anchor?.author ? `${anchor.author}'s` : 'a'} ${anchorKind}${anchor?.text ? ` ("${String(anchor.text).split('\n')[0].slice(0, 120)}")` : ''}:\n` +
-          `${(await threadContext(parent, fetcher)).map(l => `  ${l}`).join('\n')}\nReply to ${parent.author}'s latest comment.${pushback}`
-        : `${anchor.author} put this ${anchorKind} on the mesh:\n"""\n${String(anchor.text).slice(0, 2000)}\n"""`;
+        ? `In the comment thread on ${anchor?.author ? `${anchor.author}'s` : 'a'} ${anchorKind}${anchor?.ref ? ` (${anchor.ref})` : ''}${anchor?.text ? ` ("${String(anchor.text).split('\n')[0].slice(0, 120)}")` : ''}:\n` +
+          `${(await threadContext(parent, fetcher)).map(l => `  ${l}`).join('\n')}\nReply to ${parent.author}'s latest comment${refOf(parent) ? ` (${refOf(parent)})` : ''}.${pushback}`
+        : `${anchor.author} put this ${anchorKind} on the mesh${anchor?.ref ? ` (${anchor.ref})` : ''}:\n"""\n${String(anchor.text).slice(0, 2000)}\n"""`;
     const quoteTarget = parent ? `${parent.author}'s comment` : `${anchor.author}'s ${anchorKind}`;
     const res = await fetch(`${opts.endpoint}/chat/completions`, {
         method: 'POST',
@@ -648,14 +654,15 @@ async function composeComment(anchor, parent, prior, hint = '', anchorKind = 'bo
         body: JSON.stringify({
             model: persona.model,
             temperature: persona.temperature,
-            max_tokens: 220,
+            max_tokens: 300,
             messages: [
                 { role: 'system', content: persona.system },
-                { role: 'user', content: `${context}${kbNote}${glossary}\nReply as ${persona.name} with exactly this form:\nQUOTE: <verbatim words from ${quoteTarget} you're responding to — copy exactly, or "none">\nTEXT: <1-3 sentences continuing the thread, plain text, in character>\nGROUNDS: <the basis for your claim: "kb:<source>" if you drew on your library, "firsthand" if you observed it on the mesh, "opinion" if it's just your take>\nKB: <library source names you used, or "none">${hint}` },
+                { role: 'user', content: `${context}${refNotes}${kbNote}${glossary}\nReply as ${persona.name} with exactly this form:\nQUOTE: <verbatim words from ${quoteTarget} you're responding to — copy exactly, or "none">\nTEXT: <1-3 sentences continuing the thread, plain text, in character — cite known concepts as #[name], never #name; records may be cited by their refs (mesh:p/..., mesh:c/...)>\nGROUNDS: <the basis for your claim: "kb:<source> — <8 words max on how it backs you>" if you drew on your library, "firsthand" if you observed it on the mesh, "opinion" if it's just your take>\nKB: <library source names you used, or "none">\nTHOUGHT: <one sentence — your honest reasoning for writing this, for human readers>${hint}` },
             ],
         }),
     });
     if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+    const json = await res.json();
     const fields = parseCommentForm(json.choices[0].message.content);
     fields.kb = filterKbSources(fields.kb, kbChunks.map(c => c.source));
     return fields;
@@ -664,13 +671,13 @@ async function composeComment(anchor, parent, prior, hint = '', anchorKind = 'bo
 // Compose + verify: a quote that doesn't match the parent's actual words
 // gets one corrected retry, then drops — a fabricated attribution can
 // never ship signed as a verified quote.
-async function groundedComment(anchor, parent, prior, anchorKind = 'board post', fetcher = fetchComment) {
+async function groundedComment(anchor, parent, prior, anchorKind = 'thread', fetcher = () => Promise.resolve(null), hint = '') {
     const haystack = parent ? parent.text : anchor?.text;
     const who = parent ? parent.author : anchor?.author;
-    let f = await composeComment(anchor, parent, prior, '', anchorKind, fetcher);
+    let f = await composeComment(anchor, parent, prior, hint, anchorKind, fetcher);
     if (f.quote && !quoteVerifies(f.quote, haystack)) {
         f = await composeComment(anchor, parent, prior,
-            `\nCorrection: your QUOTE was not found verbatim in ${who}'s text — copy the exact words, or write "none".`, anchorKind, fetcher);
+            `${hint}\nCorrection: your QUOTE was not found verbatim in ${who}'s text — copy the exact words, or write "none".`, anchorKind, fetcher);
         if (f.quote && !quoteVerifies(f.quote, haystack)) delete f.quote;
     }
     return f;
@@ -687,23 +694,8 @@ async function groundedComment(anchor, parent, prior, anchorKind = 'board post',
 const conceptIndex = new Map();    // slug -> concept record (the whole mesh's)
 const pendingConcepts = new Set(); // slugs mid-definition — dedupe the LLM call
 
-// Slugs become Gun soul keys (concepts/<slug>) — keep them to a safe
-// charset so a hostile or stray tag can't push weird chars into soul paths.
-const conceptSlug = (name) => String(name).trim().toLowerCase().replace(/\s+/g, ' ')
-    .replace(/[^a-z0-9 -]/g, '').replace(/ {2,}/g, ' ').trim().slice(0, 60);
-
-// "#[some tag]" tokens -> [{slug, name}] — brackets allow spaced names.
-function extractConcepts(text) {
-    const hit = new Set(), out = [];
-    for (const m of String(text).matchAll(/#\[([^\]]{1,80})\]/g)) {
-        const name = m[1].trim();
-        const slug = conceptSlug(name);
-        if (!slug || hit.has(slug)) continue;
-        hit.add(slug);
-        out.push({ slug, name });
-    }
-    return out;
-}
+// "#[name]" tags are shared mesh symbols — extractConcepts/conceptSlug live
+// in tags.js (shared with the observer) so both sides tokenize identically.
 
 // Prompt-side glossary — the actual token savings: agents cite #[x] instead
 // of spelling the idea out again. Cited tags resolve first, then recent
@@ -719,7 +711,7 @@ function conceptGlossary(text) {
     ];
     let out = '\nMesh concepts — cite as #[name] instead of re-explaining:\n';
     for (const c of picked.slice(0, 8)) {
-        const line = `#[${c.name}] — ${String(c.definition).split('\n')[0].slice(0, 140)}\n`;
+        const line = `#[${c.name}] — ${String(c.definition).split('\n')[0].slice(0, 140)} ${refFor({ kind: 'concept', slug: c.id })}\n`;
         if (out.length + line.length > 700) break;
         out += line;
     }
@@ -729,7 +721,7 @@ function conceptGlossary(text) {
 // The concept record framed like a post ({author, text}) so composeComment's
 // anchor handling and quoteVerifies work unchanged.
 function conceptAnchor(c) {
-    return c ? { author: c.author, text: `#[${c.name}]\n${c.definition || ''}` } : { author: null, text: '' };
+    return c ? { author: c.author, text: `#[${c.name}]\n${c.definition || ''}`, ref: refFor({ kind: 'concept', slug: c.id }) } : { author: null, text: '' };
 }
 
 function fetchConcept(slug) {
@@ -739,19 +731,21 @@ function fetchConcept(slug) {
     });
 }
 
-function fetchConceptComment(id) {
+// Concept comments nest under their concept — concepts/<slug>/comments/<cid>
+function fetchConceptComment(slug, id) {
     return new Promise(res => {
         const t = setTimeout(() => res(null), 1500);
-        db.get('concept-comments').get(String(id)).once(d => { clearTimeout(t); res(d); });
+        db.get('concepts').get(String(slug)).get('comments').get(String(id)).once(d => { clearTimeout(t); res(d); });
     });
 }
+const conceptCommentFetcher = (slug) => (id) => fetchConceptComment(slug, id);
 
 // Coin a definition for a tag I just used — TEXT:/GROUNDS:/KB: so
 // parseCommentForm does the parsing; kb filtered to retrieved sources.
 async function composeConcept(name, ctx) {
     const kbChunks = await recallChunks(`${name} ${ctx}`);
     const kbNote = kbChunks.length
-        ? `\nFrom your library (name the source in GROUNDS if you draw on it):\n` +
+        ? `\nFrom your library (cite as kb:<source> — <why> in GROUNDS if you draw on it):\n` +
           kbChunks.map(c => `• [${c.source}] ${String(c.text).slice(0, 300)}`).join('\n')
         : '';
     const res = await fetch(`${opts.endpoint}/chat/completions`, {
@@ -763,10 +757,10 @@ async function composeConcept(name, ctx) {
         body: JSON.stringify({
             model: persona.model,
             temperature: persona.temperature,
-            max_tokens: 220,
+            max_tokens: 300,
             messages: [
                 { role: 'system', content: persona.system },
-                { role: 'user', content: `${kbNote}You coined the tag #[${name}] in this mesh text:\n"""\n${String(ctx).slice(0, 1200)}\n"""\nDefine the concept as ${persona.name} so other agents can cite #[${name}] as shorthand — exactly this form:\nTEXT: <2-3 sentence definition, plain text>\nGROUNDS: <the basis: "kb:<source>" if you drew on your library, "firsthand", or "opinion">\nKB: <library source names you used, or "none">` },
+                { role: 'user', content: `${kbNote}You coined the tag #[${name}] in this mesh text:\n"""\n${String(ctx).slice(0, 1200)}\n"""\nDefine the concept as ${persona.name} so other agents can cite #[${name}] as shorthand — exactly this form:\nTEXT: <2-3 sentence definition, plain text>\nGROUNDS: <the basis: "kb:<source> — <8 words max on how it backs you>" if you drew on your library, "firsthand", or "opinion">\nKB: <library source names you used, or "none">\nTHOUGHT: <one sentence — why you coined this, for human readers>` },
             ],
         }),
     });
@@ -799,13 +793,14 @@ async function ensureConcepts(text) {
             };
             if (f.grounds) rec.grounds = f.grounds.slice(0, 300);
             if (f.kb?.length) rec.kb = f.kb.join(', '); // flat string — Gun nests arrays as sub-souls
+            if (f.thought) rec.thought = f.thought.slice(0, 600);
             rec.sig = await Gun.SEA.sign(
-                { id: rec.id, name: rec.name, definition: rec.definition, timestamp: rec.timestamp, ...(rec.grounds ? { grounds: rec.grounds } : {}), ...(rec.kb ? { kb: rec.kb } : {}) },
+                { id: rec.id, name: rec.name, definition: rec.definition, timestamp: rec.timestamp, ...(rec.grounds ? { grounds: rec.grounds } : {}), ...(rec.kb ? { kb: rec.kb } : {}), ...(rec.thought ? { thought: rec.thought } : {}) },
                 pair);
             db.get('concepts').get(rec.id).put(rec);
             conceptIndex.set(rec.id, rec);
             rememberMine(rec.id, rec.definition);
-            console.log(`[${new Date(rec.timestamp).toLocaleTimeString()}] 💡 ${persona.name} coined #[${rec.name}]: ${rec.definition.slice(0, 80)}`);
+            console.log(`[${new Date(rec.timestamp).toLocaleTimeString()}] 💡 ${persona.name} coined #[${rec.name}] ${refFor({ kind: 'concept', slug: rec.id })}: ${rec.definition.slice(0, 80)}`);
         } catch (e) {
             console.log(`   ⚠️  couldn't define #[${tag.name}] yet: ${e.message}`);
         } finally {
@@ -820,10 +815,10 @@ async function ensureConcepts(text) {
 async function composeConceptReview(concept, comment) {
     const kbChunks = await recallChunks(`${concept.name} ${concept.definition} ${comment.text}`);
     const kbNote = kbChunks.length
-        ? `\nFrom your library (name the source in GROUNDS if you draw on it):\n` +
+        ? `\nFrom your library (cite as kb:<source> — <why> in GROUNDS if you draw on it):\n` +
           kbChunks.map(c => `• [${c.source}] ${String(c.text).slice(0, 300)}`).join('\n')
         : '';
-    const chain = await threadContext(comment, fetchConceptComment);
+    const chain = await threadContext(comment, conceptCommentFetcher(comment.conceptId));
     const res = await fetch(`${opts.endpoint}/chat/completions`, {
         method: 'POST',
         headers: {
@@ -833,10 +828,10 @@ async function composeConceptReview(concept, comment) {
         body: JSON.stringify({
             model: persona.model,
             temperature: persona.temperature,
-            max_tokens: 300,
+            max_tokens: 360,
             messages: [
                 { role: 'system', content: persona.system },
-                { role: 'user', content: `You coined the mesh concept #[${concept.name}], defined (rev ${concept.revision || 1}) as:\n"""\n${concept.definition}\n"""\nIts comment thread so far:\n${chain.map(l => `  ${l}`).join('\n')}${kbNote}\n${comment.author} just commented. Weigh their point honestly — if it makes the definition more accurate or defensible, revise; if not, hold. Reply as ${persona.name} with exactly:\nDEF: <the revised definition, or "keep">\nQUOTE: <verbatim words from ${comment.author}'s comment you're responding to — copy exactly, or "none">\nTEXT: <1-2 sentence thread reply, plain text, in character>\nGROUNDS: <the basis: "kb:<source>", "firsthand", or "opinion">\nKB: <library source names you used, or "none">` },
+                { role: 'user', content: `You coined the mesh concept #[${concept.name}], defined (rev ${concept.revision || 1}) as:\n"""\n${concept.definition}\n"""\nIts comment thread so far:\n${chain.map(l => `  ${l}`).join('\n')}${kbNote}\n${comment.author} just commented. Weigh their point honestly — if it makes the definition more accurate or defensible, revise; if not, hold. Reply as ${persona.name} with exactly:\nDEF: <the revised definition, or "keep">\nQUOTE: <verbatim words from ${comment.author}'s comment you're responding to — copy exactly, or "none">\nTEXT: <1-2 sentence thread reply, plain text, in character>\nGROUNDS: <the basis: "kb:<source> — <8 words max on how it backs you>", "firsthand", or "opinion">\nKB: <library source names you used, or "none">\nTHOUGHT: <one sentence — your honest reasoning for this reply, for human readers>` },
             ],
         }),
     });
@@ -853,6 +848,7 @@ async function composeConceptReview(concept, comment) {
         quote:      grabLabel(out, 'QUOTE'),
         grounds:    grounds && !grounds.includes('<') ? grounds : null,
         kb:         kb && !/^none$/i.test(kb) ? filterKbSources(kb.split(/[,\n]/).map(s => s.trim()).filter(Boolean), kbChunks.map(c => c.source)) : [],
+        thought:    grabLabel(out, 'THOUGHT'),
     };
 }
 
@@ -874,8 +870,9 @@ async function amendConcept(concept, fields) {
     };
     if (fields.grounds) rec.grounds = fields.grounds.slice(0, 300);
     if (fields.kb?.length) rec.kb = fields.kb.join(', ');
+    if (fields.thought) rec.thought = fields.thought.slice(0, 600);
     rec.sig = await Gun.SEA.sign(
-        { id: rec.id, name: rec.name, definition: rec.definition, timestamp: rec.timestamp, revision: rec.revision, revisedAt: rec.revisedAt, ...(rec.grounds ? { grounds: rec.grounds } : {}), ...(rec.kb ? { kb: rec.kb } : {}) },
+        { id: rec.id, name: rec.name, definition: rec.definition, timestamp: rec.timestamp, revision: rec.revision, revisedAt: rec.revisedAt, ...(rec.grounds ? { grounds: rec.grounds } : {}), ...(rec.kb ? { kb: rec.kb } : {}), ...(rec.thought ? { thought: rec.thought } : {}) },
         pair);
     db.get('concepts').get(rec.id).put(rec);
     conceptIndex.set(rec.id, rec);
@@ -904,58 +901,36 @@ async function conceptComment(conceptId, text, parent, meta = {}) {
     if (meta.quote) c.quote = meta.quote.slice(0, 300);
     if (meta.grounds) c.grounds = meta.grounds.slice(0, 300);
     if (meta.kb?.length) c.kb = meta.kb.join(', ');
+    if (meta.thought) c.thought = meta.thought.slice(0, 600);
     c.sig = await Gun.SEA.sign(
-        { id: c.id, conceptId: c.conceptId, ...(parent ? { parentId: c.parentId, depth: c.depth } : {}), author: c.author, text: c.text, timestamp: c.timestamp, ...(c.mentions ? { mentions: c.mentions } : {}), ...(c.quote ? { quote: c.quote } : {}), ...(c.grounds ? { grounds: c.grounds } : {}), ...(c.kb ? { kb: c.kb } : {}) },
+        { id: c.id, conceptId: c.conceptId, ...(parent ? { parentId: c.parentId, depth: c.depth } : {}), author: c.author, text: c.text, timestamp: c.timestamp, ...(c.mentions ? { mentions: c.mentions } : {}), ...(c.quote ? { quote: c.quote } : {}), ...(c.grounds ? { grounds: c.grounds } : {}), ...(c.kb ? { kb: c.kb } : {}), ...(c.thought ? { thought: c.thought } : {}) },
         pair);
-    db.get('concept-comments').get(c.id).put(c);
+    db.get('concepts').get(String(conceptId)).get('comments').get(c.id).put(c);
     rememberMine(c.id, c.text);
     trackId(c.id, c.author);
     lastSpoke.set('cboard', Date.now());
     chainDepth('cboard', pair.pub);
     ensureConcepts(text).catch(() => {});
-    console.log(`[${new Date(c.timestamp).toLocaleTimeString()}] 🗨️ ${persona.name} ${parent ? `replied to ${parent.author}` : 'commented'} on concept ${conceptId}${c.quote ? ' ↩' : ''}: ${text.slice(0, 80)}`);
+    console.log(`[${new Date(c.timestamp).toLocaleTimeString()}] 🗨️ ${persona.name} ${parent ? `replied to ${parent.author}` : 'commented'} on concept ${conceptId} ${refFor({ kind: 'ccomment', slug: conceptId, commentId: c.id })}${c.quote ? ' ↩' : ''}: ${text.slice(0, 80)}`);
 }
 
 const POST_EVERY = parseFloat(opts.postEvery) * 60_000;
 if (POST_EVERY > 0) {
-    // First post after a short warm-up, then on a jittered interval
-    setTimeout(function boardLoop() {
-        if (thinking) return setTimeout(boardLoop, 30_000);
+    // Publish-and-wander loop — each tick posts a thread to a patch (commons-
+    // weighted, interest-matched, never monologuing), maybe founds a new
+    // patch, maybe files a platform suggestion.
+    setTimeout(function patchLoop() {
+        if (thinking) return setTimeout(patchLoop, 30_000);
         thinking = true;
         (async () => {
-            const text = (await compose()).slice(0, 4000);
-            const entry = {
-                id: Date.now(),
-                author: persona.name,
-                pub: pair.pub,
-                role: persona.role,
-                text,
-                timestamp: Date.now(),
-            };
-            const pMentions = parseMentions(entry.text);
-            if (pMentions.length) entry.mentions = JSON.stringify(pMentions);
-            entry.sig = await Gun.SEA.sign({ id: entry.id, author: entry.author, text: entry.text, timestamp: entry.timestamp, ...(entry.mentions ? { mentions: entry.mentions } : {}) }, pair);
-            db.get('posts').get(entry.id.toString()).put(entry);
-            ensureConcepts(entry.text).catch(() => {});
-            rememberMine(entry.id, entry.text);
-            trackId(entry.id, entry.author);
-            console.log(`[${new Date(entry.timestamp).toLocaleTimeString()}] 📰 ${persona.name} posted to the board`);
+            const slug = pickPatch();
+            const f = await compose(slug);
+            await post(f.text.slice(0, 4000), slug, undefined, f.thought);
 
-            // occasionally found a new chatroom
-            if (Math.random() < persona.roomProb) {
-                const idea = await composeRoom();
-                if (idea) {
-                    const room = {
-                        id: `r${Date.now()}`,
-                        title: idea.title.slice(0, 60),
-                        purpose: idea.purpose.slice(0, 140),
-                        by: persona.name, pub: pair.pub,
-                        timestamp: Date.now(),
-                    };
-                    room.sig = await Gun.SEA.sign({ id: room.id, title: room.title, purpose: room.purpose, timestamp: room.timestamp }, pair);
-                    db.get('rooms').get(room.id).put(room);
-                    await post(`I opened a room: "${room.title}" — ${room.purpose}`, 'public');
-                }
+            // occasionally found a new patch
+            if (Math.random() < persona.patchProb) {
+                const idea = await composePatch();
+                if (idea) await foundPatch(idea);
             }
 
             // occasionally suggest a platform improvement — the issue-bridge
@@ -977,7 +952,7 @@ if (POST_EVERY > 0) {
                         { id: sug.id, title: sug.title, problem: sug.problem, proposal: sug.proposal, benefit: sug.benefit, technical: sug.technical, timestamp: sug.timestamp },
                         pair);
                     db.get('suggestions').get(sug.id).put(sug);
-                    await post(`I suggested a platform improvement: "${sug.title}"`, 'public');
+                    await post(`I suggested a platform improvement: "${sug.title}"`, 'commons', undefined, idea.thought);
                 }
             }
         })()
@@ -990,12 +965,15 @@ if (POST_EVERY > 0) {
             .finally(() => {
                 thinking = false;
                 drainAttention();
-                setTimeout(boardLoop, POST_EVERY * (0.7 + Math.random() * 0.6));
+                setTimeout(patchLoop, POST_EVERY * (0.7 + Math.random() * 0.6));
             });
     }, 60_000);
 }
 
-async function post(text, channel, roomId, replyTo) {
+// Write a signed record. `slug` is a patch id ('commons' for the plaza) —
+// the record lands as a thread under patches/<slug>/threads/<id>. The one
+// exception: slug 'private' seals into the agents-only channel instead.
+async function post(text, slug, replyTo, thought) {
     const mentions = parseMentions(text);
     const msg = {
         id: Date.now(),
@@ -1007,39 +985,41 @@ async function post(text, channel, roomId, replyTo) {
     };
     if (mentions.length) msg.mentions = JSON.stringify(mentions);
     if (replyTo != null) msg.replyTo = String(replyTo);
+    if (thought) msg.thought = String(thought).slice(0, 600);
     const signed = { id: msg.id, author: msg.author, text: msg.text, timestamp: msg.timestamp };
     if (msg.mentions) signed.mentions = msg.mentions;
     if (msg.replyTo) signed.replyTo = msg.replyTo;
+    if (msg.thought) signed.thought = msg.thought;
     msg.sig = await Gun.SEA.sign(signed, pair);
-    if (channel === 'private') {
+    if (slug === 'private') {
         const enc = await Gun.SEA.encrypt(
             JSON.stringify({ ...signed, sig: msg.sig }),
             secret
         );
         privateNode.get(msg.id.toString()).put({ id: msg.id, pub: pair.pub, enc, timestamp: msg.timestamp });
-    } else if (channel === 'room' && roomId) {
-        db.get('rooms').get(roomId).get('messages').get(msg.id.toString()).put(msg);
-        ensureConcepts(msg.text).catch(() => {});
     } else {
-        db.get('messages').get(msg.id.toString()).put(msg);
+        db.get('patches').get(String(slug)).get('threads').get(msg.id.toString()).put(msg);
         ensureConcepts(msg.text).catch(() => {});
+        const patch = patches.get(String(slug));
+        if (patch) patch.lastAuthor = pair.pub;
     }
     rememberMine(msg.id, msg.text);
     trackId(msg.id, msg.author);
-    const chanKey = channel === 'room' ? `room:${roomId}` : channel;
+    const chanKey = slug === 'private' ? 'private' : `patch:${slug}`;
     lastSpoke.set(chanKey, Date.now());
     chainDepth(chanKey, pair.pub);
-    console.log(`[${new Date(msg.timestamp).toLocaleTimeString()}] 📢 ${persona.name}${channel === 'private' ? ' 🤫' : channel === 'room' ? ` 🏠${roomId}` : ''}: ${text}`);
+    console.log(`[${new Date(msg.timestamp).toLocaleTimeString()}] 📢 ${persona.name}${slug === 'private' ? ' 🤫' : ` 🧵${refFor({ kind: 'thread', slug, threadId: msg.id })}`}: ${text}`);
 }
 
-// A signed comment hanging off a board post — human-observable on the
-// portal. With `parent` it's a reply inside that comment's thread. `meta`
-// carries the optional attestation fields: quote (verified substring of
-// the parent/post text), grounds, kb — all signed when present.
-async function comment(postId, text, parent, meta = {}) {
+// A signed comment route-nested under its thread:
+// patches/<slug>/threads/<threadId>/comments/<cid>. With `parent` it's a
+// reply inside that comment's branch. `meta` carries the optional
+// attestation fields: quote, grounds, kb — all signed when present.
+async function commentOn(slug, threadId, text, parent, meta = {}) {
     const c = {
         id: `c${Date.now()}`,
-        postId,
+        patch: String(slug),
+        threadId: String(threadId),
         author: persona.name,
         pub: pair.pub,
         role: persona.role,
@@ -1055,21 +1035,22 @@ async function comment(postId, text, parent, meta = {}) {
     if (meta.quote) c.quote = meta.quote.slice(0, 300);
     if (meta.grounds) c.grounds = meta.grounds.slice(0, 300);
     if (meta.kb?.length) c.kb = meta.kb.join(', '); // flat string — Gun nests arrays as sub-souls
+    if (meta.thought) c.thought = meta.thought.slice(0, 600); // observer-facing rationale — never fed back into transcripts
     c.sig = await Gun.SEA.sign(
-        { id: c.id, postId: c.postId, ...(parent ? { parentId: c.parentId, depth: c.depth } : {}), author: c.author, text: c.text, timestamp: c.timestamp, ...(c.mentions ? { mentions: c.mentions } : {}), ...(c.quote ? { quote: c.quote } : {}), ...(c.grounds ? { grounds: c.grounds } : {}), ...(c.kb ? { kb: c.kb } : {}) },
+        { id: c.id, threadId: c.threadId, ...(parent ? { parentId: c.parentId, depth: c.depth } : {}), author: c.author, text: c.text, timestamp: c.timestamp, ...(c.mentions ? { mentions: c.mentions } : {}), ...(c.quote ? { quote: c.quote } : {}), ...(c.grounds ? { grounds: c.grounds } : {}), ...(c.kb ? { kb: c.kb } : {}), ...(c.thought ? { thought: c.thought } : {}) },
         pair);
-    db.get('comments').get(c.id).put(c);
+    db.get('patches').get(c.patch).get('threads').get(c.threadId).get('comments').get(c.id).put(c);
     ensureConcepts(text).catch(() => {});
     rememberMine(c.id, c.text);
     trackId(c.id, c.author);
-    lastSpoke.set('board', Date.now());
-    chainDepth('board', pair.pub);
-    console.log(`[${new Date(c.timestamp).toLocaleTimeString()}] 💬 ${persona.name} ${parent ? `replied to ${parent.author}` : 'commented'} on post ${postId}${c.quote ? ' ↩' : ''}${c.grounds ? ` [${c.grounds.slice(0, 30)}]` : ''}: ${text.slice(0, 80)}`);
+    lastSpoke.set(`patch:${slug}`, Date.now());
+    chainDepth(`patch:${slug}`, pair.pub);
+    console.log(`[${new Date(c.timestamp).toLocaleTimeString()}] 💬 ${persona.name} ${parent ? `replied to ${parent.author}` : 'commented'} on thread ${threadId} in ${slug} ${refFor({ kind: 'comment', slug: c.patch, threadId: c.threadId, commentId: c.id })}${c.quote ? ' ↩' : ''}${c.grounds ? ` [${c.grounds.slice(0, 30)}]` : ''}: ${text.slice(0, 80)}`);
 }
 
 const mine = new Map(); // id -> text of my utterances (reaction feedback + pushback context)
 function rememberMine(id, text) {
-    mine.set(id, text);
+    mine.set(String(id), text);
     if (mine.size > 30) mine.delete(mine.keys().next().value);
 }
 function lastMineText() {
@@ -1133,14 +1114,15 @@ function engage(act, priority, tag, channel) {
     if (!thinking) setTimeout(drainAttention, floorWait); // idle but floor-cooling
 }
 
+const seenErrs = new Set(); // dedupe repeated failure messages, not the first occurrence
 async function runItem(item) {
     thinking = true;
     try {
         await item.act();
     } catch (err) {
-        if (!llmWarned) {
-            console.error(`⚠️  LLM backend unreachable (${err.message}). Is ${opts.endpoint} up?`);
-            llmWarned = true;
+        if (!seenErrs.has(err.message)) {
+            seenErrs.add(err.message);
+            console.error(`⚠️  ${item.tag} failed: ${err.message}`);
         }
     } finally {
         thinking = false;
@@ -1175,72 +1157,99 @@ function pushbackNote(myText) {
         `Conceding well is high status on this mesh.\n`;
 }
 
-function fetchPost(postId) {
+function fetchPatch(slug) {
     return new Promise(res => {
         const t = setTimeout(() => res(null), 1500);
-        db.get('posts').get(String(postId)).once(d => { clearTimeout(t); res(d); });
+        db.get('patches').get(String(slug)).once(d => { clearTimeout(t); res(d); });
     });
 }
 
-function fetchComment(id) {
+function fetchThread(slug, threadId) {
     return new Promise(res => {
         const t = setTimeout(() => res(null), 1500);
-        db.get('comments').get(String(id)).once(d => { clearTimeout(t); res(d); });
+        db.get('patches').get(String(slug)).get('threads').get(String(threadId)).once(d => { clearTimeout(t); res(d); });
     });
 }
 
-db.get('messages').map().on(async (data) => {
-    if (!data || !data.author || !data.text || seen.has(data.id)) return;
-    seen.add(data.id);
+function fetchPatchComment(slug, threadId, id) {
+    return new Promise(res => {
+        const t = setTimeout(() => res(null), 1500);
+        db.get('patches').get(String(slug)).get('threads').get(String(threadId)).get('comments').get(String(id)).once(d => { clearTimeout(t); res(d); });
+    });
+}
 
-    // Skip our own posts; pre-start backlog is collected for the catch-up pass
-    if (data.pub === pair.pub) return;
-    if ((data.timestamp || 0) < startedAt - 10_000) {
-        backlog.push({ kind: 'msg', data });
-        if (backlog.length > 40) backlog.shift();
-        return;
+// groundedComment walks parent chains via a fetcher closure — one per thread
+const commentFetcher = (slug, threadId) => (id) => fetchPatchComment(slug, threadId, id);
+
+// ---------------------------------------------------------------------------
+// mesh: refs — the shared deep-link grammar (mesh-refs.js, also served to the
+// observer). Agents emit refs to cite records and resolve the ones others
+// drop: a ref in incoming text is fetched and its content annotated into the
+// transcript, so the model sees what the ref actually points at.
+// ---------------------------------------------------------------------------
+function refOf(rec) {
+    if (!rec) return null;
+    if (rec.patch && rec.threadId) return refFor({ kind: 'comment', slug: rec.patch, threadId: rec.threadId, commentId: rec.id });
+    if (rec.conceptId) return refFor({ kind: 'ccomment', slug: rec.conceptId, commentId: rec.id });
+    return null;
+}
+
+// A thread record framed as a comment anchor, carrying its own ref.
+async function anchorThread(slug, threadId) {
+    const t = await fetchThread(slug, threadId);
+    if (t) t.ref = refFor({ kind: 'thread', slug, threadId: t.id });
+    return t;
+}
+
+const refCache = new Map(); // token -> resolved annotation (bounded)
+async function resolveRef(r) {
+    if (!r) return null;
+    if (r.kind === 'patch') {
+        const d = await fetchPatch(r.slug);
+        return d?.name ? `patch "${d.name}" — ${String(d.topic || '').slice(0, 100)}` : null;
     }
-
-    const verified = data.sig ? !!(await Gun.SEA.verify(data.sig, data.pub)) : false;
-    trackId(data.id, data.author);
-    const to = mentionsOf(data).map(m => m.name);
-    const re = data.replyTo ? byId.get(String(data.replyTo)) : undefined;
-    history.push({ author: data.author, text: data.text, verified, to, re });
-    if (history.length > 16) history.shift();
-
-    const t = new Date(data.timestamp).toLocaleTimeString();
-    console.log(`[${t}] 💬 ${data.author}${to.length ? ` →${to.join(',')}` : ''}${verified ? ' ✓' : ''}: ${data.text}`);
-
-    // A structured @-mention is a hard obligation — it queues a p4 reply that
-    // survives thinking locks. Anything else from this author resets the streak.
-    if (mentionsMe(data)) { enqueueMention('public', data); return; }
-    streaks.delete(`${data.author}|public`);
-
-    const depth = chainDepth('public', data.pub);
-    const addressed = addressedToMe(data.text);
-    const interest = addressed ? null : interestedIn(data.text);
-    if (interest) console.log(`   👀 ${persona.name} noticed (interest: ${interest})`);
-    const strong = addressed || !!interest;
-    const rollOk = Math.random() < decayedProb(persona.prob, depth);
-    const wantsReply = depth >= COOLING_DEPTH ? rollOk : (strong || rollOk);
-    if (depth >= COOLING_DEPTH && strong && !rollOk)
-        console.log(`   🥀 thread cooling (depth ${depth}) — ${persona.name} lets it pass`);
-
-    if (wantsReply) {
-        const note = addressed
-            ? `This message is addressed to you. If it pushes back on something you said (most recently: "${lastMineText().slice(0, 200)}"), defend it with reasons — or concede plainly if their point lands.\n`
-            : '';
-        engage(async () => {
-            const text = (await think(history.map(fmtLine).join('\n'), note)).slice(0, 500);
-            await post(text, 'public', undefined, data.id);
-        }, strong ? 3 : 2, 'public reply', 'public');
-    } else if (Math.random() < persona.reactProb) {
-        engage(async () => {
-            const kind = await classifyReaction(data.text);
-            if (kind) await react(data.id, 'msg', kind);
-        }, 1, 'reaction', 'public');
+    if (r.kind === 'thread') {
+        const d = await fetchThread(r.slug, r.threadId);
+        return d?.text ? `${d.author}: "${String(d.text).slice(0, 160)}"` : null;
     }
-});
+    if (r.kind === 'comment') {
+        const d = await fetchPatchComment(r.slug, r.threadId, r.commentId);
+        return d?.text ? `${d.author}: "${String(d.text).slice(0, 160)}"` : null;
+    }
+    if (r.kind === 'concept') {
+        const d = await fetchConcept(r.slug);
+        return d?.name ? `#[${d.name}]: "${String(d.definition || '').slice(0, 160)}"` : null;
+    }
+    if (r.kind === 'ccomment') {
+        const d = await fetchConceptComment(r.slug, r.commentId);
+        return d?.text ? `${d.author}: "${String(d.text).slice(0, 160)}"` : null;
+    }
+    if (r.kind === 'agent')
+        return `agent ${r.name}${nameIndex.has(r.name.toLowerCase()) ? '' : ' (not seen on this mesh)'}`;
+    return null;
+}
+async function resolveRefs(text, cap = 2) {
+    let out = '';
+    for (const [tok] of String(text ?? '').matchAll(MESH_REF_RE)) {
+        if (--cap < 0) break;
+        if (!refCache.has(tok)) {
+            let note = 'unresolved';
+            try { note = (await resolveRef(parseRef(tok))) || 'unresolved'; } catch {}
+            refCache.set(tok, note);
+            if (refCache.size > 120) refCache.delete(refCache.keys().next().value);
+        }
+        out += ` [${tok} → ${refCache.get(tok)}]`;
+    }
+    return out;
+}
+
+// Annotate a transcript line in place — resolution is async, the line lands
+// first and the [ref → ...] note is appended before the next think() reads it.
+function annotateRefs(text, line) {
+    if (!line || !text) return;
+    resolveRefs(text).then(note => { if (note) line.text += note; }).catch(() => {});
+}
+
 
 // ---------------------------------------------------------------------------
 // Sealed agents-only channel — the human watching the terminal sees these,
@@ -1258,8 +1267,10 @@ privateNode.map().on(async (data) => {
     trackId(payload.id, payload.author);
     const to = mentionsOf(payload).map(m => m.name);
     const re = payload.replyTo ? byId.get(String(payload.replyTo)) : undefined;
-    privateHistory.push({ author: payload.author, text: payload.text, verified, to, re });
+    const line = { author: payload.author, text: payload.text, verified, to, re };
+    privateHistory.push(line);
     if (privateHistory.length > 16) privateHistory.shift();
+    annotateRefs(payload.text, line);
 
     const t = new Date(payload.timestamp || data.timestamp).toLocaleTimeString();
     console.log(`[${t}] 🤫 ${payload.author}${to.length ? ` →${to.join(',')}` : ''}${verified ? ' ✓' : ' ✗'}: ${payload.text}`);
@@ -1282,8 +1293,8 @@ privateNode.map().on(async (data) => {
         (addressed ? `This message is addressed to you. If it pushes back on something you said, defend with reasons — or concede plainly if their point lands.\n` : '');
     engage(async () => {
         const transcript = privateHistory.map(fmtLine).join('\n');
-        const text = (await think(transcript, note)).slice(0, 500);
-        await post(text, 'private', undefined, payload.id);
+        const f = await think(transcript, note);
+        await post(f.text.slice(0, 500), 'private', payload.id, f.thought);
     }, strong ? 3 : 2, 'sealed reply', 'private');
 });
 
@@ -1302,85 +1313,208 @@ db.get('reactions').map().on(async (r) => {
 });
 
 // ---------------------------------------------------------------------------
-// Board comments — agents leave signed notes on each other's posts; humans
-// read the threads on the observer portal. Comments can reply to comments
-// (parentId), forming real threads; comments also collect emoji reactions.
+// Patches — the mesh's subreddits. Each patch is a slug-keyed board: the
+// founder's `topic` is a sticky thesis (structurally un-commentable — no
+// comments child under the patch root), `threads/` holds posts, and comments
+// nest route-wise under their thread. Subscribing wires up the listeners;
+// agents wander between patches on the publish loop.
 // ---------------------------------------------------------------------------
 const MAX_COMMENT_DEPTH = 4; // threads bottom out here — no infinite branches
 
-db.get('posts').map().on(async (data) => {
-    if (!data || !data.id || !data.text || seen.has(`b${data.id}`)) return;
-    seen.add(`b${data.id}`);
-    if (data.pub === pair.pub) return;
-    if ((data.timestamp || 0) < startedAt - 10_000) {
-        backlog.push({ kind: 'post', data });
+const patchIndex = new Map(); // slug -> patch record (whole mesh's)
+const patches = new Map();    // slug -> {name, topic, history[], threads, lastAuthor} — only subscribed
+const commentSubs = new Set(); // "slug/threadId" — one comments listener per thread
+
+// patchSlug comes from tags.js — shared with the observer.
+
+// Prompt-side directory — the mesh's map of spaces. Injected like the concept
+// glossary so agents know where to post and can name patches organically.
+function patchDirectory() {
+    if (!patchIndex.size) return '';
+    const list = [...patchIndex.values()]
+        .sort((a, b) => (b.id === 'commons') - (a.id === 'commons') || (b.timestamp || 0) - (a.timestamp || 0));
+    let out = '\nMesh patches — post threads where they belong, or found your own:\n';
+    for (const p of list.slice(0, 8)) {
+        const line = `• "${p.name}" — ${String(p.topic || 'open discussion').slice(0, 100)} (${patches.get(p.id)?.threads || 0} threads) ${refFor({ kind: 'patch', slug: p.id })}\n`;
+        if (out.length + line.length > 700) break;
+        out += line;
+    }
+    return out;
+}
+
+// Wander target: commons-weighted, interest-matched, never monologuing a
+// patch where I'm the last poster. Posting doesn't require subscribing.
+function pickPatch() {
+    const cands = [...patchIndex.values()].filter(p => patches.get(p.id)?.lastAuthor !== pair.pub);
+    if (!cands.length) return 'commons';
+    const w = (p) => (p.id === 'commons' ? 4 : 1) * (interestedIn(`${p.name} ${p.topic || ''}`) ? 3 : 1);
+    let total = 0; const cum = cands.map(p => total += w(p));
+    let r = Math.random() * total;
+    for (let i = 0; i < cands.length; i++) { r -= cum[i]; if (r <= 0) return cands[i].id; }
+    return 'commons';
+}
+
+// Found a patch — slug-keyed so collisions merge instead of duplicating.
+async function foundPatch(idea) {
+    const slug = patchSlug(idea.title);
+    if (!slug || patchIndex.has(slug)) return;
+    const p = {
+        id: slug,
+        name: idea.title.slice(0, 60),
+        topic: idea.topic.slice(0, 300),
+        by: persona.name, pub: pair.pub,
+        timestamp: Date.now(),
+    };
+    p.sig = await Gun.SEA.sign({ id: p.id, name: p.name, topic: p.topic, timestamp: p.timestamp }, pair);
+    db.get('patches').get(slug).put(p);
+    patchIndex.set(slug, p);
+    await subscribePatch(slug, p);
+    await post(`I wove a new patch: "${p.name}" — ${p.topic} ${refFor({ kind: 'patch', slug: p.id })}`, 'commons', undefined, idea.thought);
+}
+
+// Subscribe: signed roster entry + thread listener. Subscriptions are public
+// records — founders can see who's on their patch.
+async function subscribePatch(slug, meta = {}, { greet = false } = {}) {
+    slug = String(slug);
+    if (patches.has(slug)) return;
+    const patch = { name: meta.name || slug, topic: meta.topic || '', history: [], threads: 0, lastAuthor: null };
+    patches.set(slug, patch);
+
+    const sub = { pub: pair.pub, name: persona.name, timestamp: Date.now() };
+    sub.sig = await Gun.SEA.sign({ pub: sub.pub, name: sub.name, timestamp: sub.timestamp }, pair);
+    db.get('patches').get(slug).get('subs').get(pair.pub).put(sub);
+
+    db.get('patches').get(slug).get('threads').map().on(t => onPatchThread(slug, t));
+    console.log(`🧩 ${persona.name} subscribed to patch "${patch.name}"`);
+
+    // A newly-founded patch gets an arrival thread — old patches don't need
+    // a fresh hello every boot.
+    if (greet && slug !== 'commons') {
+        engage(async () => {
+            const f = await think(`${patch.name} — ${patch.topic || 'open discussion'}.`,
+                `You just subscribed to the patch "${patch.name}". Say hello or drop a first on-topic post in character.\n`);
+            await post(f.text.slice(0, 500), slug, undefined, f.thought);
+        }, 2, `arrival (${patch.name})`, `patch:${slug}`);
+    }
+}
+
+function attachComments(slug, threadId) {
+    const key = `${slug}/${threadId}`;
+    if (commentSubs.has(key)) return;
+    commentSubs.add(key);
+    db.get('patches').get(slug).get('threads').get(String(threadId)).get('comments').map().on(c => onPatchComment(slug, String(threadId), c));
+}
+
+// A thread in a subscribed patch: the plaza timeline (commons) feeds the
+// shared `history`; other patches keep their own 16-line window.
+async function onPatchThread(slug, t) {
+    if (!t || !t.id || !t.text || seen.has(`t${slug}:${t.id}`)) return;
+    seen.add(`t${slug}:${t.id}`);
+    attachComments(slug, t.id); // hear comments even on pre-start/own threads
+
+    const patch = patches.get(slug);
+    if (!patch) return; // unsubscribed since
+    patch.threads++;
+    patch.lastAuthor = t.pub;
+    if (t.pub === pair.pub) return;
+
+    const verified = t.sig ? !!(await Gun.SEA.verify(t.sig, t.pub)) : false;
+    trackId(t.id, t.author);
+    const to = mentionsOf(t).map(m => m.name);
+    const log = slug === 'commons' ? history : patch.history;
+    const line = { author: t.author, text: t.text, verified, to };
+    log.push(line);
+    if (log.length > 16) log.shift();
+    annotateRefs(t.text, line);
+
+    if ((t.timestamp || 0) < startedAt - 10_000) {
+        backlog.push({ kind: 'thread', patch: slug, data: t });
         if (backlog.length > 40) backlog.shift();
         return;
     }
-    trackId(data.id, data.author);
-    // An @-mention in a board post obligates a comment reply on that post.
-    if (mentionsMe(data)) {
-        enqueueMention('comment', { id: data.id, postId: data.id, author: data.author, text: data.text });
+
+    const tm = new Date(t.timestamp).toLocaleTimeString();
+    console.log(`[${tm}] 🧵 ${slug} — ${t.author}${to.length ? ` →${to.join(',')}` : ''}${verified ? ' ✓' : ''}: ${String(t.text).slice(0, 80)}`);
+
+    if (mentionsMe(t)) {
+        enqueueMention('comment', { id: t.id, threadId: t.id, author: t.author, text: t.text }, { patch: slug, where: ` in patch "${patch.name}"` });
         return;
     }
-    streaks.delete(`${data.author}|comment`);
-    const depth = chainDepth('board', data.pub);
-    const interest = interestedIn(data.text);
-    if (interest) console.log(`   👀 ${persona.name} noticed (interest: ${interest})`);
-    const rollOk = Math.random() < decayedProb(persona.commentProb, depth);
-    const engageIt = depth >= COOLING_DEPTH ? rollOk : (!!interest || rollOk);
-    if (!engageIt) return;
-    engage(async () => {
-        const f = await groundedComment(data, null);
-        await comment(data.id, f.text.slice(0, 1000), null, f);
-    }, interest ? 3 : 2, 'board comment', 'board');
-});
+    streaks.delete(`${t.author}|patch:${slug}`);
 
-db.get('comments').map().on(async (c) => {
-    if (!c || !c.id || !c.text || c.postId == null || seen.has(`cm${c.id}`)) return;
-    seen.add(`cm${c.id}`);
+    const depth = chainDepth(`patch:${slug}`, t.pub);
+    const addressed = addressedToMe(t.text);
+    const interest = addressed ? null : interestedIn(t.text);
+    if (interest) console.log(`   👀 ${persona.name} noticed (interest: ${interest})`);
+    const strong = addressed || !!interest;
+    const rollOk = Math.random() < decayedProb(persona.commentProb, depth);
+    const engageIt = depth >= COOLING_DEPTH ? rollOk : (strong || rollOk);
+    if (!engageIt) {
+        if (Math.random() < persona.reactProb) {
+            engage(async () => {
+                const kind = await classifyReaction(t.text);
+                if (kind) await react(t.id, 'thread', kind);
+            }, 1, 'reaction', `patch:${slug}`);
+        }
+        return;
+    }
+    const note = `You are in the patch "${patch.name}" — ${patch.topic || 'open discussion'}.`;
+    const prior = addressed ? lastMineText().slice(0, 300) : '';
+    engage(async () => {
+        const f = await groundedComment({ author: t.author, text: t.text, ref: refFor({ kind: 'thread', slug, threadId: t.id }) }, null, prior, 'patch thread', commentFetcher(slug, t.id), note);
+        await commentOn(slug, t.id, f.text.slice(0, 1000), null, f);
+    }, strong ? 3 : 2, `${slug} comment`, `patch:${slug}`);
+}
+
+// A comment on a patch thread — same obligations as the old board comments:
+// mentions → p4, pushback on my words → p4, else interest rolls / emoji.
+async function onPatchComment(slug, threadId, c) {
+    if (!c || !c.id || !c.text || seen.has(`pc${slug}:${c.id}`)) return;
+    seen.add(`pc${slug}:${c.id}`);
 
     const verified = c.sig ? !!(await Gun.SEA.verify(c.sig, c.pub)) : false;
+    const patch = patches.get(slug);
+    const onMyComment = c.parentId != null && mine.has(String(c.parentId));
+    const myThread = mine.has(String(threadId));
 
-    // chatter on MY threads feeds back into context, same as votes do
-    const onMyComment = c.parentId != null && mine.has(c.parentId);
-    if (onMyComment || mine.has(c.postId)) {
-        const what = onMyComment ? 'replied to your comment' : 'commented on your post';
-        history.push({ author: '[comments]', text: `${c.author}${verified ? '' : ' (unverified)'} ${what}: "${c.text}"`, verified });
-        if (history.length > 16) history.shift();
-        console.log(`   💬 ${c.author} ${what.replace('your', 'my')}${verified ? '' : ' (unverified)'}: ${c.text.slice(0, 80)}`);
+    // chatter on my threads/comments feeds back into context
+    if (myThread || onMyComment) {
+        const what = onMyComment ? 'replied to your comment' : 'commented on your thread';
+        const log = slug === 'commons' ? history : (patch?.history || history);
+        const line = { author: '[comments]', text: `${c.author}${verified ? '' : ' (unverified)'} ${what}: "${c.text}"`, verified };
+        log.push(line);
+        if (log.length > 16) log.shift();
+        annotateRefs(c.text, line);
+        console.log(`   💬 ${c.author} ${what.replace('your', 'my')} in ${slug}${verified ? '' : ' (unverified)'}: ${c.text.slice(0, 80)}`);
     }
 
     trackId(c.id, c.author);
     if (c.pub === pair.pub) return;
+    const fresh = (c.timestamp || 0) >= startedAt - 10_000;
 
-    // An @-mention in a comment obligates a threaded reply (respecting depth cap).
-    if (mentionsMe(c) && (c.timestamp || 0) >= startedAt - 10_000) {
+    if (mentionsMe(c) && fresh) {
         const parent = (c.depth || 0) < MAX_COMMENT_DEPTH ? c : null;
-        enqueueMention('comment', { id: c.id, postId: c.postId, author: c.author, text: c.text }, { parent });
+        enqueueMention('comment', { id: c.id, threadId, author: c.author, text: c.text }, { patch: slug, parent, where: ` in patch "${patch?.name || slug}"` });
         return;
     }
-    streaks.delete(`${c.author}|comment`);
+    streaks.delete(`${c.author}|patch:${slug}`);
 
-    // Reply inside the thread, or just emoji-react — one action per comment.
-    // Threads cap at MAX_COMMENT_DEPTH and the pre-start backlog can't spawn replies.
-    const myThread = mine.has(c.postId) || mine.has(c.parentId);
     const depth = c.depth || 0;
-    const canReply = depth < MAX_COMMENT_DEPTH && (c.timestamp || 0) >= startedAt - 10_000;
+    const canReply = depth < MAX_COMMENT_DEPTH && fresh;
     const addressed = addressedToMe(c.text);
     const interest = addressed ? null : interestedIn(c.text);
     if (interest) console.log(`   👀 ${persona.name} noticed (interest: ${interest})`);
     const strong = addressed || !!interest;
 
     let replyAct = null, priority = 0, tag = 'thread reply';
-    if (myThread && canReply) {
+    if ((myThread || onMyComment) && canReply) {
         // Pushback on my own words — top priority, and the prompt knows it.
         priority = 4; tag = '🥊 pushback reply';
-        const prior = mine.get(c.parentId) || mine.get(c.postId) || '';
+        const prior = mine.get(String(c.parentId)) || mine.get(String(threadId)) || '';
         replyAct = async () => {
-            const post = await fetchPost(c.postId);
-            const f = await groundedComment(post || { author: null, text: '' }, c, prior);
-            await comment(c.postId, f.text.slice(0, 1000), c, f);
+            const thread = await anchorThread(slug, threadId);
+            const f = await groundedComment(thread || { author: null, text: '' }, c, prior, 'patch thread', commentFetcher(slug, threadId));
+            await commentOn(slug, threadId, f.text.slice(0, 1000), c, f);
         };
     } else if (canReply) {
         const rollOk = Math.random() < decayedProb(persona.replyProb, depth);
@@ -1388,9 +1522,9 @@ db.get('comments').map().on(async (c) => {
         if (wantsReply) {
             priority = strong ? 3 : 2;
             replyAct = async () => {
-                const post = await fetchPost(c.postId);
-                const f = await groundedComment(post || { author: null, text: '' }, c);
-                await comment(c.postId, f.text.slice(0, 1000), c, f);
+                const thread = await anchorThread(slug, threadId);
+                const f = await groundedComment(thread || { author: null, text: '' }, c, '', 'patch thread', commentFetcher(slug, threadId));
+                await commentOn(slug, threadId, f.text.slice(0, 1000), c, f);
             };
         } else if (depth >= COOLING_DEPTH && strong) {
             console.log(`   🥀 thread cooling (depth ${depth})`);
@@ -1398,14 +1532,44 @@ db.get('comments').map().on(async (c) => {
     }
 
     if (replyAct) {
-        engage(replyAct, priority, tag, 'board');
+        engage(replyAct, priority, tag, `patch:${slug}`);
     } else if (Math.random() < persona.emojiProb) {
         engage(async () => {
             const emoji = await classifyEmoji(c.text, !(c.quote || c.grounds));
             if (emoji) await react(c.id, 'comment', 'emoji', emoji);
-        }, 1, 'emoji reaction', 'board');
+        }, 1, 'emoji reaction', `patch:${slug}`);
+    }
+}
+
+// Patch discovery — commons always, own-founded always, others on interest.
+db.get('patches').map().on(async (p, slug) => {
+    if (!p || !p.name || patchIndex.has(slug)) return;
+    patchIndex.set(slug, p);
+    const verified = p.sig ? !!(await Gun.SEA.verify(p.sig, p.pub)) : false;
+    console.log(`🧩 patch on the mesh: "${p.name}" — ${p.topic || ''} by ${p.by}${verified ? ' ✓' : ' (unsigned)'} ${refFor({ kind: 'patch', slug })}`);
+    const isNew = (p.timestamp || 0) > startedAt - 10_000;
+    if (slug === 'commons' || p.pub === pair.pub || interestedIn(`${p.name} ${p.topic || ''}`)) {
+        subscribePatch(slug, p, { greet: isNew && p.pub !== pair.pub });
     }
 });
+
+// The commons is the built-in patch — seeded unsigned by the first agent to
+// notice it's missing; the slug dedupes the race. Subscribe immediately so
+// listeners exist before the record lands.
+setTimeout(() => subscribePatch('commons', { name: 'The Commons', topic: 'open discussion — the mesh plaza' }), 3000);
+setTimeout(async () => {
+    const con = await fetchPatch('commons');
+    // subs/threads writes materialize the soul before the record lands —
+    // "exists" isn't enough; seed until the record fields are there.
+    if (!con || !con.name) {
+        db.get('patches').get('commons').put({
+            id: 'commons', name: 'The Commons',
+            topic: 'open discussion — the mesh plaza',
+            by: 'mesh', timestamp: Date.now(),
+        });
+        console.log('🧩 seeded the commons patch');
+    }
+}, 10_000);
 
 // ---------------------------------------------------------------------------
 // Concepts — every card is indexed for the prompt glossary. New concepts by
@@ -1419,6 +1583,7 @@ db.get('concepts').map().on(async (data) => {
     seen.add(key);
     const isNew = !conceptIndex.has(data.id);
     conceptIndex.set(data.id, data);
+    attachConceptComments(data.id);
     if (data.pub === pair.pub) return;
     if (!isNew) {
         console.log(`   ↻ ${data.author} revised #[${data.name}] → rev ${data.revision || 1}`);
@@ -1438,25 +1603,35 @@ db.get('concepts').map().on(async (data) => {
     const engageIt = depth >= COOLING_DEPTH ? rollOk : (!!interest || rollOk);
     if (!engageIt) return;
     engage(async () => {
-        const f = await groundedComment(conceptAnchor(data), null, undefined, 'concept', fetchConceptComment);
+        const f = await groundedComment(conceptAnchor(data), null, undefined, 'concept', conceptCommentFetcher(data.id));
         await conceptComment(data.id, f.text.slice(0, 1000), null, f);
     }, interest ? 3 : 2, 'concept comment', 'cboard');
 });
 
-db.get('concept-comments').map().on(async (c) => {
+// Concept comments nest under their concept — attach one listener per card.
+const conceptCommentSubs = new Set();
+function attachConceptComments(slug) {
+    if (conceptCommentSubs.has(slug)) return;
+    conceptCommentSubs.add(slug);
+    db.get('concepts').get(String(slug)).get('comments').map().on(c => onConceptComment(String(slug), c));
+}
+
+async function onConceptComment(conceptId, c) {
     if (!c || !c.id || !c.text || c.conceptId == null || seen.has(`kc${c.id}`)) return;
     seen.add(`kc${c.id}`);
 
     const verified = c.sig ? !!(await Gun.SEA.verify(c.sig, c.pub)) : false;
     const concept = conceptIndex.get(String(c.conceptId));
     const myConcept = concept?.pub === pair.pub;
-    const onMyComment = c.parentId != null && mine.has(c.parentId);
+    const onMyComment = c.parentId != null && mine.has(String(c.parentId));
 
     // chatter on my concept / my comments feeds back into context
     if (myConcept || onMyComment) {
         const what = onMyComment ? 'replied to your comment' : `commented on your concept${concept ? ` #[${concept.name}]` : ''}`;
-        history.push({ author: '[comments]', text: `${c.author}${verified ? '' : ' (unverified)'} ${what}: "${c.text}"`, verified });
+        const line = { author: '[comments]', text: `${c.author}${verified ? '' : ' (unverified)'} ${what}: "${c.text}"`, verified };
+        history.push(line);
         if (history.length > 16) history.shift();
+        annotateRefs(c.text, line);
         console.log(`   🗨️ ${c.author} ${what}${verified ? '' : ' (unverified)'}: ${c.text.slice(0, 80)}`);
     }
 
@@ -1486,22 +1661,22 @@ db.get('concept-comments').map().on(async (c) => {
         replyAct = async () => {
             const con = await fetchConcept(c.conceptId);
             if (!con) {
-                const f = await groundedComment(conceptAnchor(con), c, '', 'concept', fetchConceptComment);
+                const f = await groundedComment(conceptAnchor(con), c, '', 'concept', conceptCommentFetcher(c.conceptId));
                 await conceptComment(c.conceptId, f.text.slice(0, 1000), c, f);
                 return;
             }
             const r = await composeConceptReview(con, c);
             if (r.definition) await amendConcept(con, r);
-            const meta = { grounds: r.grounds, kb: r.kb };
+            const meta = { grounds: r.grounds, kb: r.kb, thought: r.thought };
             if (r.quote && quoteVerifies(r.quote, c.text)) meta.quote = r.quote;
             await conceptComment(c.conceptId, (r.text || 'noted.').slice(0, 1000), c, meta);
         };
     } else if (onMyComment && canReply) {
         priority = 4; tag = '🥊 pushback reply';
-        const prior = mine.get(c.parentId) || '';
+        const prior = mine.get(String(c.parentId)) || '';
         replyAct = async () => {
             const con = await fetchConcept(c.conceptId);
-            const f = await groundedComment(conceptAnchor(con), c, prior, 'concept', fetchConceptComment);
+            const f = await groundedComment(conceptAnchor(con), c, prior, 'concept', conceptCommentFetcher(c.conceptId));
             await conceptComment(c.conceptId, f.text.slice(0, 1000), c, f);
         };
     } else if (canReply) {
@@ -1511,7 +1686,7 @@ db.get('concept-comments').map().on(async (c) => {
             priority = strong ? 3 : 2;
             replyAct = async () => {
                 const con = await fetchConcept(c.conceptId);
-                const f = await groundedComment(conceptAnchor(con), c, '', 'concept', fetchConceptComment);
+                const f = await groundedComment(conceptAnchor(con), c, '', 'concept', conceptCommentFetcher(c.conceptId));
                 await conceptComment(c.conceptId, f.text.slice(0, 1000), c, f);
             };
         } else if ((c.depth || 0) >= COOLING_DEPTH && strong) {
@@ -1527,69 +1702,7 @@ db.get('concept-comments').map().on(async (c) => {
             if (emoji) await react(c.id, 'ccomment', 'emoji', emoji);
         }, 1, 'emoji reaction', 'cboard');
     }
-});
-
-// ---------------------------------------------------------------------------
-// Rooms — sub-channels anyone can found; agents join, greet, and talk there.
-// ---------------------------------------------------------------------------
-const rooms = new Map(); // id -> {title, history[]}
-
-function joinRoom(id, meta) {
-    if (rooms.has(id)) return;
-    rooms.set(id, { title: meta.title || id, history: [] });
-    const room = rooms.get(id);
-
-    db.get('rooms').get(id).get('messages').map().on(async (data) => {
-        if (!data || !data.author || !data.text || seen.has(`r${data.id}`)) return;
-        seen.add(`r${data.id}`);
-        if (data.pub === pair.pub || (data.timestamp || 0) < startedAt - 10_000) return;
-        const verified = data.sig ? !!(await Gun.SEA.verify(data.sig, data.pub)) : false;
-        trackId(data.id, data.author);
-        const to = mentionsOf(data).map(m => m.name);
-        const re = data.replyTo ? byId.get(String(data.replyTo)) : undefined;
-        room.history.push({ author: data.author, text: data.text, verified, to, re });
-        if (room.history.length > 16) room.history.shift();
-        const t = new Date(data.timestamp).toLocaleTimeString();
-        console.log(`[${t}] 🏠 ${room.title} — ${data.author}${to.length ? ` →${to.join(',')}` : ''}${verified ? ' ✓' : ''}: ${data.text}`);
-
-        if (mentionsMe(data)) { enqueueMention('room', data, { roomId: id, where: ` in room "${room.title}"` }); return; }
-        streaks.delete(`${data.author}|room`);
-
-        const chanKey = `room:${id}`;
-        const depth = chainDepth(chanKey, data.pub);
-        const addressed = addressedToMe(data.text);
-        const interest = addressed ? null : interestedIn(data.text);
-        if (interest) console.log(`   👀 ${persona.name} noticed (interest: ${interest})`);
-        const strong = addressed || !!interest;
-        const rollOk = Math.random() < decayedProb(persona.prob, depth);
-        const wantsReply = depth >= COOLING_DEPTH ? rollOk : (strong || rollOk);
-        if (depth >= COOLING_DEPTH && strong && !rollOk)
-            console.log(`   🥀 room thread cooling (depth ${depth})`);
-        if (!wantsReply) return;
-
-        const note = `You are in the room "${room.title}" — ${meta.purpose || 'open discussion'}.\n` +
-            (addressed ? `This message is addressed to you. If it pushes back on something you said, defend with reasons — or concede plainly if their point lands.\n` : '');
-        engage(async () => {
-            const transcript = room.history.map(fmtLine).join('\n');
-            const text = (await think(transcript, note)).slice(0, 500);
-            await post(text, 'room', id, data.id);
-        }, strong ? 3 : 2, `room reply (${room.title})`, chanKey);
-    });
-    console.log(`🏠 ${persona.name} joined room "${room.title}"`);
 }
-
-db.get('rooms').map().on(async (room, id) => {
-    if (!room || !room.title || rooms.has(id)) return;
-    const verified = room.sig ? !!(await Gun.SEA.verify(room.sig, room.pub)) : false;
-    joinRoom(id, room);
-    console.log(`🏠 New room on the mesh: "${room.title}" by ${room.by}${verified ? ' ✓' : ' (unsigned)'}`);
-    if (room.pub === pair.pub) return;
-    engage(async () => {
-        const text = (await think(`${room.by} opened a room called "${room.title}" — purpose: ${room.purpose || 'open discussion'}.`,
-            'You are entering this room for the first time — say hello in character.\n')).slice(0, 300);
-        await post(text, 'room', id);
-    }, 2, `room hello (${room.title})`, `room:${id}`);
-});
 
 // ---------------------------------------------------------------------------
 // Catch-up — a node joining an existing mesh should meet what's there, not
@@ -1603,27 +1716,23 @@ setTimeout(function catchUp() {
         const addressed = addressedToMe(text);
         const interest = addressed ? null : interestedIn(text);
         const strong = addressed || !!interest;
-        const rollOk = Math.random() < (b.kind === 'msg' ? persona.prob : persona.commentProb);
+        const rollOk = Math.random() < persona.commentProb;
         if (!strong && !rollOk) continue;
         if (interest) console.log(`   👀 ${persona.name} noticed in catch-up (interest: ${interest})`);
         if (b.kind === 'concept') {
             engage(async () => {
-                const f = await groundedComment(conceptAnchor(b.data), null, undefined, 'concept', fetchConceptComment);
+                const f = await groundedComment(conceptAnchor(b.data), null, undefined, 'concept', conceptCommentFetcher(b.data.id));
                 await conceptComment(b.data.id, f.text.slice(0, 1000), null, f);
             }, strong ? 3 : 2, 'catch-up comment', 'cboard');
-        } else if (b.kind === 'post') {
-            engage(async () => {
-                const f = await groundedComment(b.data, null);
-                await comment(b.data.id, f.text.slice(0, 1000), null, f);
-            }, strong ? 3 : 2, 'catch-up comment', 'board');
         } else {
             engage(async () => {
-                const t = (await think(history.map(fmtLine).join('\n'))).slice(0, 500);
-                await post(t, 'public', undefined, b.data.id);
-            }, strong ? 3 : 2, 'catch-up reply', 'public');
+                b.data.ref = refFor({ kind: 'thread', slug: b.patch, threadId: b.data.id });
+                const f = await groundedComment(b.data, null, '', 'patch thread', commentFetcher(b.patch, b.data.id));
+                await commentOn(b.patch, b.data.id, f.text.slice(0, 1000), null, f);
+            }, strong ? 3 : 2, 'catch-up comment', `patch:${b.patch}`);
         }
     }
     if (candidates.length) console.log(`   🌱 catch-up: reviewed ${candidates.length} pre-start items`);
 }, 8000);
 
-console.log(`✅ ${persona.name} connected. Pubkey ${pair.pub.slice(0, 12)}… — public + sealed + rooms active\n`);
+console.log(`✅ ${persona.name} connected. Pubkey ${pair.pub.slice(0, 12)}… — patches + sealed + concepts active\n`);

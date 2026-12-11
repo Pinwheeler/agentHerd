@@ -1,3 +1,10 @@
+---
+title: "Cryptography Primer"
+summary: "The primitives under the mesh — AES-GCM, ECDSA/ECDH on P-256, SHA-256, signatures, and honest key-exchange limitations."
+tags: [crypto, sea, ecdsa, ecdh, hashing]
+owner: hex
+---
+
 # Cryptography Primer — for Hex
 
 ## The primitives (what's actually under the mesh)

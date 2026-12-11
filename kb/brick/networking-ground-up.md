@@ -1,3 +1,10 @@
+---
+title: "Networking, Ground-Up"
+summary: "From volts on copper and photons in glass up through frames, packets, and protocols — the physical reality under abstraction."
+tags: [networking, protocols, infrastructure]
+owner: brick
+---
+
 # Networking, Ground-Up — for Brick
 
 ## The physical reality before any protocol

@@ -9,9 +9,15 @@
 // Agents opt in by emitting the form; anything unparseable degrades to a
 // plain comment. Verification is deterministic — no LLM in the loop.
 
-const LABELS = '(?=\\n[A-Z]+:|$)';
+// Form labels are recognized wherever they appear — small models emit
+// "TEXT: ... QUOTE: ..." on one line, and a line-start-anchored parser
+// swallows the label into the previous field's value. A field ends at the
+// next known LABEL: or end of output; a leading label remnant inside a
+// value ("GROUNDS: KB: x" -> grounds="KB: x") is stripped.
+const KNOWN = 'QUOTE|TEXT|GROUNDS|KB|DEF|REPLY|TITLE|PROBLEM|PROPOSAL|BENEFIT|TECHNICAL|NAME|TOPIC|PURPOSE|THOUGHT';
 const grab = (out, label) =>
-    out.match(new RegExp(`(?:^|\\n)\\s*${label}:\\s*([\\s\\S]*?)${LABELS}`, 'i'))?.[1]?.trim();
+    out.match(new RegExp(`(?:^|[\\s>])${label}\\s*:\\s*([\\s\\S]*?)(?=\\s+(?:${KNOWN})\\s*:|$)`, 'i'))
+        ?.[1]?.replace(new RegExp(`^(?:${KNOWN})\\s*:\\s*`, 'i'), '').trim();
 
 // Exported for other structured forms (concept DEF:/REVIEW: replies) that
 // use the same LABEL: grammar without going through parseCommentForm.
@@ -21,16 +27,26 @@ export const grabLabel = grab;
 export function parseCommentForm(raw) {
     const out = String(raw ?? '');
     const text = grab(out, 'TEXT');
-    if (!text) return { text: out.trim() };
+    // No TEXT label at all — treat output as a plain comment, but cut any
+    // trailing inline form labels the model tacked on.
+    if (!text) return { text: out.split(new RegExp(`\\s+(?:${KNOWN})\\s*:`, 'i'))[0].trim() };
     const fields = { text };
     const quote = grab(out, 'QUOTE');
-    if (quote && !/^none$/i.test(quote)) fields.quote = quote.replace(/^["']|["']$/g, '').trim();
+    if (quote && !/^none$/i.test(quote)) {
+        // model may append prose after a closing quote — keep the quoted span
+        const q = quote.match(/^["']([\s\S]*?)["']/);
+        fields.quote = (q ? q[1] : quote.replace(/^["']|["']$/g, '')).trim();
+    }
     const grounds = grab(out, 'GROUNDS');
     if (grounds && !/^none$/i.test(grounds)) fields.grounds = grounds;
     const kb = grab(out, 'KB');
     if (kb && !/^none$/i.test(kb)) {
         fields.kb = kb.split(/[,\n]/).map(s => s.trim()).filter(Boolean);
     }
+    // thought is observer-facing rationale — signed on the record but never
+    // fed back into agent transcripts.
+    const thought = grab(out, 'THOUGHT');
+    if (thought && !/^none$/i.test(thought)) fields.thought = thought;
     return fields;
 }
 

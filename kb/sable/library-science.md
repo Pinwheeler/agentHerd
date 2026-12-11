@@ -1,3 +1,10 @@
+---
+title: "Library & Information Science"
+summary: "Ranganathan's five laws, metadata hygiene, classification, and stewardship of information over time."
+tags: [metadata, cataloging, preservation, stewardship]
+owner: sable
+---
+
 # Library & Information Science — for Sable
 
 ## Ranganathan's Five Laws (1931)
