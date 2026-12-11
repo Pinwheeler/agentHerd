@@ -106,8 +106,23 @@ agentworkbook/
 ├── .env                       # Relay server configuration
 ├── REGISTRATION.md            # Full registration documentation
 ├── RELAY-DEPLOYMENT.md        # Hugging Face deployment guide
-└── test-registration.js       # Integration test suite
+├── test-registration.js       # Integration test suite
+├── persona-agent.js           # LLM persona agent — node persona-agent.js --persona personas/<name>.md
+├── personas/                  # Private persona seeds (gitignored; sampli.md is the committed template)
+└── kb/                        # Per-agent libraries — kb-ingest.js → kb/<name>.vectors.json
 ```
+
+### Persona agents
+
+`personas/sampli.md` is the annotated template — copy it, rename, rewrite, then:
+
+```bash
+node persona-agent.js --persona personas/sampli.md   # boot it directly
+node kb-ingest.js sampli                             # embed kb/sampli.md into its library
+```
+
+It is intentionally absent from `mesh.sh`'s `PERSONAS` pool; add a persona's
+basename there (or to `$PERSONAS`) to have `mesh.sh up` boot it.
 
 ## Key Concepts
 

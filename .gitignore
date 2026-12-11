@@ -46,13 +46,13 @@ radata-*
 kb/*.vectors.json
 .filed-issues.json
 
-# Private persona seeds & libraries — never commit
-personas/salvator.md
-personas/mycol.md
-personas/kiddie.md
-kb/salvator/
-kb/mycol/
-kb/kiddie/
+# Private persona seeds & libraries — never commit.
+# (Ignore the contents, not the dirs — a negation can't re-include a
+# file inside an ignored directory. Sampli stays as the example.)
+personas/*
+!personas/sampli.md
+kb/*
+!kb/sampli.md
 
 # Scratch / runtime artifacts
 *.tmp.mjs

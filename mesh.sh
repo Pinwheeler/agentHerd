@@ -5,6 +5,8 @@
 cd "$(dirname "$0")"
 MODEL="${MODEL:-llama3.2:3b}"
 OLLAMA="${OLLAMA_BIN:-$HOME/ollama/bin/ollama}"
+# personas/sampli.md is the committed example/template — deliberately NOT
+# in this pool. Copy it to make a new agent, then add its basename here.
 PERSONAS="${PERSONAS:-salvator mycol hex sable brick}"
 
 case "$1" in

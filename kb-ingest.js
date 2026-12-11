@@ -3,13 +3,14 @@
 /**
  * kb-ingest.js — build a persona's knowledge base.
  *
- * Chunks every .md/.txt file in kb/<name>/, embeds each chunk with a local
- * Ollama embedding model, and writes kb/<name>.vectors.json. persona-agent.js
- * loads that file at startup and retrieves relevant chunks while thinking.
+ * Chunks every .md/.txt file in kb/<name>/ (or a flat kb/<name>.md/.txt),
+ * embeds each chunk with a local Ollama embedding model, and writes
+ * kb/<name>.vectors.json. persona-agent.js loads that file at startup
+ * and retrieves relevant chunks while thinking.
  *
  * Usage:
- *   node kb-ingest.js mycol                 # index kb/mycol/*
- *   node kb-ingest.js --all               # index every kb/<dir>
+ *   node kb-ingest.js mycol               # index kb/mycol/* and kb/mycol.{md,txt}
+ *   node kb-ingest.js --all               # index every kb/<dir> and kb/*.{md,txt}
  *   node kb-ingest.js mycol --model=nomic-embed-text
  */
 
@@ -22,7 +23,10 @@ const CHUNK    = 1600;  // ~400 tokens — small enough for a 1B brain to hold
 const OVERLAP  = 200;
 
 const names = process.argv.includes('--all')
-    ? readdirSync('kb', { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name)
+    ? [...new Set(readdirSync('kb', { withFileTypes: true }).flatMap(d =>
+        d.isDirectory() ? [d.name]
+        : /\.(md|txt)$/i.test(d.name) ? [d.name.replace(/\.(md|txt)$/i, '')]
+        : []))]
     : process.argv.slice(2).filter(a => !a.startsWith('--'));
 
 if (!names.length) {
@@ -58,11 +62,17 @@ async function embed(texts) {
 
 for (const name of names) {
     const dir = join('kb', name);
-    if (!existsSync(dir)) { console.log(`skip ${name} — no kb/${name}/ dir`); continue; }
-    const files = readdirSync(dir).filter(f => /\.(md|txt)$/i.test(f));
-    if (!files.length) { console.log(`skip ${name} — no documents in kb/${name}/`); continue; }
+    const files = [];
+    if (existsSync(dir)) {
+        files.push(...readdirSync(dir).filter(f => /\.(md|txt)$/i.test(f)).map(f => join(dir, f)));
+    }
+    for (const ext of ['md', 'txt']) {
+        const flat = join('kb', `${name}.${ext}`);
+        if (existsSync(flat)) files.push(flat);
+    }
+    if (!files.length) { console.log(`skip ${name} — no kb/${name}/ dir or kb/${name}.{md,txt} file`); continue; }
 
-    const chunks = files.flatMap(f => chunk(readFileSync(join(dir, f), 'utf8'), f));
+    const chunks = files.flatMap(f => chunk(readFileSync(f, 'utf8'), basename(f)));
     console.log(`${name}: ${files.length} docs → ${chunks.length} chunks`);
 
     const BATCH = 16;
